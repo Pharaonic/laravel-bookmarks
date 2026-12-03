@@ -24,6 +24,7 @@
   },
   "require": {
     "php": ">=8.0 <8.1",
+    "illuminate/container": "^7.30",
     "illuminate/contracts": "^7.30",
     "illuminate/database": "^7.30",
     "illuminate/support": "^7.30"

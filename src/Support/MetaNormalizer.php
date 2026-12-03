@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Pharaonic\Laravel\Bookmarks\Support;
 
 use InvalidArgumentException;
@@ -43,16 +45,11 @@ final class MetaNormalizer
         }
 
         if (is_array($meta) && $meta !== [] && self::isList($meta)) {
-            throw new InvalidArgumentException(
-                'Bookmark metadata must be a JSON object, not a list: pass an array with string keys, a stdClass, or a BookmarkMeta.'
-            );
+            throw new InvalidArgumentException(MessageTranslator::get('meta_list'));
         }
 
         if (! is_array($meta) && ! $meta instanceof stdClass) {
-            throw new InvalidArgumentException(sprintf(
-                'Bookmark metadata must be a JSON object: pass an array with string keys, a stdClass, or a BookmarkMeta, not %s.',
-                get_debug_type($meta)
-            ));
+            throw new InvalidArgumentException(MessageTranslator::get('meta_not_object', ['type' => get_debug_type($meta)]));
         }
 
         $stack = [];
@@ -77,23 +74,23 @@ final class MetaNormalizer
     public static function decode(mixed $raw): stdClass
     {
         if (! is_string($raw)) {
-            throw new UnexpectedValueException(sprintf(
-                'The stored bookmark metadata is %s, not a JSON object.', $raw === null ? 'NULL' : get_debug_type($raw)
-            ));
+            throw new UnexpectedValueException(MessageTranslator::get('stored_not_string', [
+                'type' => $raw === null ? 'NULL' : get_debug_type($raw),
+            ]));
         }
 
         try {
             $tree = json_decode($raw, false, self::DEPTH, JSON_THROW_ON_ERROR);
         } catch (JsonException $exception) {
             throw new UnexpectedValueException(
-                'The stored bookmark metadata is not valid JSON: '.$exception->getMessage().'.', 0, $exception
+                MessageTranslator::get('stored_invalid_json', ['error' => $exception->getMessage()]), 0, $exception
             );
         }
 
         if (! $tree instanceof stdClass) {
-            throw new UnexpectedValueException(sprintf(
-                'The stored bookmark metadata is a JSON %s, not a JSON object.', is_array($tree) ? 'list' : get_debug_type($tree)
-            ));
+            throw new UnexpectedValueException(is_array($tree)
+                ? MessageTranslator::get('stored_list')
+                : MessageTranslator::get('stored_scalar', ['type' => get_debug_type($tree)]));
         }
 
         return $tree;
@@ -142,7 +139,7 @@ final class MetaNormalizer
             $id = spl_object_id($value);
 
             if (isset($stack[$id])) {
-                throw new InvalidArgumentException(sprintf('Bookmark metadata cannot contain itself (at %s).', $path));
+                throw new InvalidArgumentException(MessageTranslator::get('meta_contains_itself', ['path' => $path]));
             }
 
             $stack[$id] = true;
@@ -154,9 +151,7 @@ final class MetaNormalizer
             $key = (string) $key;
 
             if (str_starts_with($key, "\0")) {
-                throw new InvalidArgumentException(sprintf(
-                    'Bookmark metadata keys cannot start with a NUL byte (at %s).', $path
-                ));
+                throw new InvalidArgumentException(MessageTranslator::get('meta_nul_key', ['path' => $path]));
             }
 
             self::assertUtf8($key, $path);
@@ -177,9 +172,7 @@ final class MetaNormalizer
     private static function value(mixed $value, string $path, int $depth, array &$stack): mixed
     {
         if ($depth > self::DEPTH) {
-            throw new InvalidArgumentException(sprintf(
-                'Bookmark metadata is nested deeper than %d levels (at %s).', self::DEPTH, $path
-            ));
+            throw new InvalidArgumentException(MessageTranslator::get('meta_too_deep', ['depth' => self::DEPTH, 'path' => $path]));
         }
 
         if ($value === null || is_bool($value) || is_int($value)) {
@@ -188,7 +181,7 @@ final class MetaNormalizer
 
         if (is_float($value)) {
             if (! is_finite($value)) {
-                throw new InvalidArgumentException(sprintf('JSON cannot store NAN or INF (at %s).', $path));
+                throw new InvalidArgumentException(MessageTranslator::get('meta_not_finite', ['path' => $path]));
             }
 
             return $value;
@@ -222,17 +215,15 @@ final class MetaNormalizer
             return $list;
         }
 
-        throw new InvalidArgumentException(sprintf(
-            'Bookmark metadata can only hold JSON values: strings, numbers, booleans, null, lists, and objects '
-            .'(arrays with string keys, stdClass, or BookmarkMeta), not %s (at %s).',
-            get_debug_type($value), $path
-        ));
+        throw new InvalidArgumentException(MessageTranslator::get('meta_invalid_value', [
+            'type' => get_debug_type($value), 'path' => $path,
+        ]));
     }
 
     private static function assertUtf8(string $value, string $path): void
     {
         if (preg_match('//u', $value) !== 1) {
-            throw new InvalidArgumentException(sprintf('Bookmark metadata must be valid UTF-8 (at %s).', $path));
+            throw new InvalidArgumentException(MessageTranslator::get('meta_invalid_utf8', ['path' => $path]));
         }
     }
 
