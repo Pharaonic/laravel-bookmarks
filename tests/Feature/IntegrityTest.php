@@ -1,7 +1,10 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Pharaonic\Laravel\Bookmarks\Tests\Feature;
 
+use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\QueryException;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Carbon;
@@ -76,6 +79,10 @@ class IntegrityTest extends TestCase
         $user = User::create();
         $post = Post::create();
 
+        if ($this->usesSnapshotIsolation()) {
+            $this->markTestSkipped('MariaDB snapshot isolation refuses the row instead: see the next test.');
+        }
+
         DB::transaction(function () use ($user, $post) {
             // MySQL (REPEATABLE READ) takes the transaction's snapshot at its first read.
             $this->assertFalse($user->hasBookmarked($post));
@@ -88,6 +95,33 @@ class IntegrityTest extends TestCase
 
         $this->assertFalse($user->hasBookmarked($post));
         $this->assertSame(0, Bookmark::query()->count());
+    }
+
+    public function test_a_snapshot_conflict_in_the_callers_transaction_is_a_serialization_failure_for_the_caller(): void
+    {
+        if (! $this->usesSnapshotIsolation()) {
+            $this->markTestSkipped('Needs MariaDB 11.6+ with innodb_snapshot_isolation.');
+        }
+
+        $user = User::create();
+        $post = Post::create();
+
+        try {
+            DB::transaction(function () use ($user, $post) {
+                $this->assertFalse($user->hasBookmarked($post));
+                $this->insertFromAnotherConnection($user, $post, '{"from":"other"}');
+                $user->bookmark($post, ['from' => 'this']);
+            });
+            $this->fail('The snapshot conflict was swallowed.');
+        } catch (QueryException $exception) {
+            $this->assertSame('40001', $exception->getCode());
+            $this->assertSame(1020, $exception->errorInfo[1] ?? null);
+        }
+
+        // The caller's transaction ended cleanly, so the connection works and a retry finds the row.
+        $this->assertSame(0, DB::transactionLevel());
+        $this->assertSame(['from' => 'this'], $user->bookmark($post, ['from' => 'this'])->meta->toArray());
+        $this->assertSame(1, Bookmark::query()->count());
     }
 
     public function test_a_violation_of_another_unique_index_is_not_swallowed(): void
@@ -209,6 +243,66 @@ class IntegrityTest extends TestCase
         $this->assertSame(1, $attempts->count);
     }
 
+    public function test_a_snapshot_conflict_outside_a_transaction_is_retried_with_one_event(): void
+    {
+        $attempts = $this->snapshotConflictOnCreating(1);
+        Event::fake([BookmarkCreated::class]);
+
+        User::create()->bookmark(Post::create());
+
+        $this->assertSame(2, $attempts->count);
+        $this->assertSame(1, Bookmark::query()->count());
+        $this->assertSame(0, DB::transactionLevel());
+        Event::assertDispatchedTimes(BookmarkCreated::class, 1);
+    }
+
+    public function test_a_snapshot_conflict_that_keeps_happening_is_thrown_as_a_serialization_failure(): void
+    {
+        $attempts = $this->snapshotConflictOnCreating(PHP_INT_MAX);
+
+        try {
+            User::create()->bookmark(Post::create());
+            $this->fail('The snapshot conflict was swallowed.');
+        } catch (QueryException $exception) {
+            $this->assertSame('40001', $exception->getCode());
+            $this->assertSame(1020, $exception->errorInfo[1] ?? null);
+            $this->assertStringContainsString('Record has changed since last read', $exception->getMessage());
+        }
+
+        $this->assertSame(3, $attempts->count);
+        $this->assertSame(0, Bookmark::query()->count());
+        $this->assertSame(0, DB::transactionLevel());
+    }
+
+    public function test_a_snapshot_conflict_inside_a_transaction_is_left_to_the_caller(): void
+    {
+        $attempts = $this->snapshotConflictOnCreating(1);
+        $user = User::create();
+
+        DB::beginTransaction();
+
+        try {
+            $user->bookmark(Post::create());
+            $this->fail('The snapshot conflict was retried inside the caller\'s transaction.');
+        } catch (QueryException $exception) {
+            $this->assertSame('40001', $exception->getCode());
+            $this->assertSame(1, DB::transactionLevel());
+        } finally {
+            DB::rollBack();
+        }
+
+        $this->assertSame(1, $attempts->count);
+    }
+
+    public function test_only_error_1020_becomes_a_serialization_failure(): void
+    {
+        $other = new PDOException('SQLSTATE[HY000]: General error: 1205 Lock wait timeout exceeded');
+        $other->errorInfo = ['HY000', 1205, 'Lock wait timeout exceeded'];
+        $exception = new QueryException('select 1', [], $other);
+
+        $this->assertSame($exception, BookmarkManager::asSerializationFailure($exception));
+    }
+
     public function test_a_pair_that_keeps_vanishing_after_a_unique_violation_is_thrown_not_looped(): void
     {
         $attempts = $this->violateOnCreating(
@@ -256,13 +350,21 @@ class IntegrityTest extends TestCase
     public function pairViolations(): array
     {
         return [
+            'mysql 5.7 and mariadb pair' => ['23000', "Duplicate entry 'x' for key 'bookmarks_unique_pair'", 1062, true],
             'mysql pair' => ['23000', "Duplicate entry 'x' for key 'bookmarks.bookmarks_unique_pair'", 1062, true],
             'mysql other' => ['23000', "Duplicate entry 'x' for key 'bookmarks.bookmarks_slug_unique'", 1062, false],
-            'pgsql pair' => ['23505', 'duplicate key value violates unique constraint "bookmarks_unique_pair"', 7, true],
-            'pgsql other' => ['23505', 'duplicate key value violates unique constraint "bookmarks_slug_unique"', 7, false],
+            'mysql, a value quoting the index' => ['23000', "Duplicate entry 'x' for key 'bookmarks_unique_pair'-1' for key 'bookmarks.bookmarks_slug_unique'", 1062, false],
+            'mysql, a longer index name' => ['23000', "Duplicate entry 'x' for key 'old_bookmarks_unique_pair'", 1062, false],
+            'pgsql pair' => ['23505', "ERROR:  duplicate key value violates unique constraint \"bookmarks_unique_pair\"\nDETAIL:  Key (bookmarkable_type)=(x) already exists.", 7, true],
+            'pgsql other' => ['23505', 'ERROR:  duplicate key value violates unique constraint "bookmarks_slug_unique"', 7, false],
+            'pgsql, a value quoting the index' => ['23505', "ERROR:  duplicate key value violates unique constraint \"bookmarks_slug_unique\"\nDETAIL:  Key (slug)=(constraint \"bookmarks_unique_pair\") already exists.", 7, false],
+            'sqlsrv pair' => ['23000', "[Microsoft][ODBC Driver 18 for SQL Server][SQL Server]Cannot insert duplicate key row in object 'dbo.bookmarks' with unique index 'bookmarks_unique_pair'. The duplicate key value is (x).", 2601, true],
+            'sqlsrv, a value quoting the index' => ['23000', "[Microsoft][ODBC Driver 18 for SQL Server][SQL Server]Cannot insert duplicate key row in object 'dbo.bookmarks' with unique index 'bookmarks_slug_unique'. The duplicate key value is (with unique index 'bookmarks_unique_pair'.).", 2601, false],
             'sqlite pair' => ['23000', 'UNIQUE constraint failed: bookmarks.bookmarkable_type, bookmarks.bookmarkable_id, bookmarks.bookmarker_type, bookmarks.bookmarker_id', 19, true],
+            'sqlite pair, extended code' => ['23000', 'UNIQUE constraint failed: bookmarks.bookmarkable_type, bookmarks.bookmarkable_id, bookmarks.bookmarker_type, bookmarks.bookmarker_id', 2067, true],
             'sqlite other' => ['23000', 'UNIQUE constraint failed: bookmarks.slug', 19, false],
             'not unique' => ['23000', 'NOT NULL constraint failed: bookmarks.meta', 19, false],
+            'not unique, naming the index' => ['23000', "Column 'bookmarks_unique_pair' cannot be null", 1048, false],
         ];
     }
 
@@ -277,6 +379,59 @@ class IntegrityTest extends TestCase
         $this->assertSame($pair, BookmarkManager::isPairViolation(new QueryException('insert ...', [], $pdo), new Bookmark));
     }
 
+    public function test_bindings_never_make_another_error_a_pair_violation(): void
+    {
+        // Laravel appends the statement with its bindings to the message.
+        $pdo = new PDOException("SQLSTATE[23000]: Integrity constraint violation: 1048 Column 'meta' cannot be null");
+        $pdo->errorInfo = ['23000', 1048, "Column 'meta' cannot be null"];
+        $exception = new QueryException('insert into "bookmarks" values (?)', [
+            "UNIQUE constraint failed: bookmarks.bookmarkable_type, bookmarks.bookmarkable_id, bookmarks.bookmarker_type, bookmarks.bookmarker_id' for key 'bookmarks_unique_pair'",
+        ], $pdo);
+
+        $this->assertStringContainsString('bookmarks_unique_pair', $exception->getMessage());
+        $this->assertFalse(BookmarkManager::isUniqueViolation($exception));
+        $this->assertFalse(BookmarkManager::isPairViolation($exception, new Bookmark));
+    }
+
+    public function test_bindings_never_make_another_error_a_snapshot_conflict(): void
+    {
+        $pdo = new PDOException('SQLSTATE[HY000]: General error: 1205 Lock wait timeout exceeded');
+        $pdo->errorInfo = ['HY000', 1205, 'Lock wait timeout exceeded'];
+        $exception = new QueryException('select 1', ["1020 Record has changed since last read in table 'bookmarks'"], $pdo);
+
+        $this->assertSame($exception, BookmarkManager::asSerializationFailure($exception));
+    }
+
+    public function test_a_stored_type_quoting_the_pair_index_never_hides_another_unique_index(): void
+    {
+        // A type that holds both the text SQLite names the pair's index with and
+        // the index name itself: classified from the message, the violation of
+        // another index would read as the pair's own, and be retried as a vanished row.
+        $type = "UNIQUE constraint failed: bookmarks.bookmarkable_type, bookmarks.bookmarkable_id, bookmarks.bookmarker_type, bookmarks.bookmarker_id' for key 'bookmarks_unique_pair";
+        Relation::morphMap([$type => User::class]);
+
+        Schema::table('bookmarks', function (Blueprint $table) {
+            $table->unique(['bookmarker_type', 'bookmarker_id'], 'bookmarks_one_per_bookmarker');
+        });
+
+        $user = User::create();
+        $user->bookmark(Post::create());
+
+        foreach ([fn () => $user->bookmark(Post::create()), fn () => $user->toggleBookmark(Post::create())] as $write) {
+            try {
+                $write();
+                $this->fail('Another unique index violation was swallowed.');
+            } catch (QueryException $exception) {
+                $this->assertStringContainsString('bookmarks_unique_pair', $exception->getMessage());
+                $this->assertTrue(BookmarkManager::isUniqueViolation($exception));
+                $this->assertFalse(BookmarkManager::isPairViolation($exception, new Bookmark));
+            }
+        }
+
+        $this->assertSame(1, Bookmark::query()->count());
+        $this->assertSame($type, Bookmark::query()->value('bookmarker_type'));
+    }
+
     /**
      * Make every insert of a bookmark fail with the unique violation.
      */
@@ -288,7 +443,7 @@ class IntegrityTest extends TestCase
         Bookmark::creating(function () use ($attempts, $message, $sqlState) {
             $attempts->count++;
             $pdo = new PDOException('SQLSTATE['.$sqlState.']: Integrity constraint violation: '.$message);
-            $pdo->errorInfo = [$sqlState, $sqlState === '23505' ? 7 : 19, $message];
+            $pdo->errorInfo = [$sqlState, $sqlState === '23505' ? 7 : 19, $sqlState === '23505' ? 'ERROR:  '.$message : $message];
 
             throw new QueryException('insert into "bookmarks" ...', [], $pdo);
         });
@@ -310,6 +465,48 @@ class IntegrityTest extends TestCase
             'updated_at' => Carbon::now(),
         ]);
         DB::disconnect('other');
+    }
+
+    /**
+     * Make the first $times inserts of a bookmark fail as MariaDB's snapshot
+     * isolation does (error 1020), which Laravel 6 does not know.
+     */
+    private function snapshotConflictOnCreating(int $times): stdClass
+    {
+        $attempts = new stdClass;
+        $attempts->count = 0;
+
+        Bookmark::creating(function () use ($attempts, $times) {
+            if (++$attempts->count > $times) {
+                return;
+            }
+
+            $message = 'SQLSTATE[HY000]: General error: 1020 Record has changed since last read in table \'bookmarks\'; try restarting transaction';
+            $pdo = new PDOException($message);
+            $pdo->errorInfo = ['HY000', 1020, 'Record has changed since last read in table \'bookmarks\'; try restarting transaction'];
+
+            throw new QueryException('select * from `bookmarks` ... for update', [], $pdo);
+        });
+
+        return $attempts;
+    }
+
+    /**
+     * Whether the database is MariaDB with snapshot isolation on (11.6+ default).
+     */
+    private function usesSnapshotIsolation(): bool
+    {
+        if (DB::connection()->getDriverName() !== 'mysql') {
+            return false;
+        }
+
+        try {
+            $row = DB::selectOne('select @@innodb_snapshot_isolation as enabled');
+        } catch (QueryException) {
+            return false;
+        }
+
+        return is_object($row) && (int) $row->enabled === 1;
     }
 
     /**
