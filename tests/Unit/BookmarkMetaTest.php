@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 use Pharaonic\Laravel\Bookmarks\ValueObjects\BookmarkMeta;
 
 function sampleBookmarkMeta(): BookmarkMeta
