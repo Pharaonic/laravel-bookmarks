@@ -1,7 +1,13 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Pharaonic\Laravel\Bookmarks\Support;
 
+use Closure;
+use Illuminate\Container\Container;
+use Illuminate\Database\Connection;
+use Illuminate\Database\DeadlockException;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\MorphMany;
@@ -10,6 +16,8 @@ use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\Event;
 use InvalidArgumentException;
+use PDO;
+use PDOException;
 use Pharaonic\Laravel\Bookmarks\Events\BookmarkCreated;
 use Pharaonic\Laravel\Bookmarks\Events\BookmarkRemoved;
 use Pharaonic\Laravel\Bookmarks\Events\BookmarkUpdated;
@@ -25,10 +33,11 @@ use UnexpectedValueException;
  *
  * Every write runs in a transaction on the bookmark model's connection. Outside
  * a caller's transaction, Laravel runs it again when the database reports a
- * deadlock or a locked SQLite file, up to ATTEMPTS times; inside one, the
- * error goes to the caller, because the database already rolled the caller's
- * transaction back. Events are dispatched after the write's own transaction,
- * so inside a caller's transaction they come before that transaction commits.
+ * deadlock, a snapshot conflict (MariaDB error 1020) or a locked SQLite file,
+ * up to ATTEMPTS times; inside one, the error goes to the caller, because the
+ * database already rolled the caller's transaction back. Events are dispatched
+ * once the outermost transaction on that connection commits, and dropped when
+ * it rolls back.
  *
  * @internal
  */
@@ -65,10 +74,10 @@ final class BookmarkManager
         }
 
         if (! is_string($class) || ! is_a($class, Bookmark::class, true)) {
-            throw new UnexpectedValueException(sprintf(
-                'The pharaonic.bookmarks.model setting must name %s or a subclass of it, not [%s].',
-                Bookmark::class, is_string($class) ? $class : get_debug_type($class)
-            ));
+            throw new UnexpectedValueException(MessageTranslator::get('invalid_model_setting', [
+                'expected' => Bookmark::class,
+                'given' => is_string($class) ? $class : get_debug_type($class),
+            ]));
         }
 
         return $class;
@@ -97,15 +106,28 @@ final class BookmarkManager
         $meta = $meta === null ? null : MetaNormalizer::normalize($meta);
         $pair = self::pair($bookmarker, $bookmarkable);
 
+        $connection = self::newModel()->getConnection();
+
+        // MariaDB 11.6+ (innodb_snapshot_isolation) refuses a locking read of a
+        // row that changed after the transaction's snapshot, and a plain read
+        // takes that snapshot. So on MariaDB, outside a caller's transaction,
+        // the first read runs before the transaction, and the write inside it
+        // only inserts or reads with a lock.
+        $exists = $connection->transactionLevel() === 0 && self::isMariaDb($connection)
+            ? self::find($pair) !== null
+            : null;
+        $runs = 0;
+
         /** @var array{0: Bookmark, 1: class-string<BookmarkCreated|BookmarkUpdated>|null} $result */
-        $result = self::newModel()->getConnection()->transaction(function () use ($pair, $meta) {
-            return self::write($pair, $meta);
-        }, self::ATTEMPTS);
+        $result = self::transaction($connection, static function () use ($pair, $meta, $exists, &$runs): array {
+            // A run after a conflict with a concurrent writer most likely finds the pair.
+            return self::write($pair, $meta, $runs++ === 0 || $exists === null ? $exists : true);
+        });
 
         [$bookmark, $event] = $result;
 
         if ($event !== null) {
-            Event::dispatch(new $event($bookmark, $bookmarker, $bookmarkable));
+            self::dispatch($connection, new $event($bookmark, $bookmarker, $bookmarkable));
         }
 
         return $bookmark;
@@ -122,12 +144,13 @@ final class BookmarkManager
             return false;
         }
 
-        $deleted = (bool) $bookmark->getConnection()->transaction(function () use ($bookmark) {
+        $connection = $bookmark->getConnection();
+        $deleted = (bool) self::transaction($connection, static function () use ($bookmark): bool {
             return self::delete($bookmark);
-        }, self::ATTEMPTS);
+        });
 
         if ($deleted) {
-            Event::dispatch(new BookmarkRemoved($bookmark, $bookmarker, $bookmarkable));
+            self::dispatch($connection, new BookmarkRemoved($bookmark, $bookmarker, $bookmarkable));
         }
 
         return $deleted;
@@ -147,8 +170,10 @@ final class BookmarkManager
         $meta = $meta === null ? new stdClass : MetaNormalizer::normalize($meta);
         $pair = self::pair($bookmarker, $bookmarkable);
 
+        $connection = self::newModel()->getConnection();
+
         /** @var array{0: Bookmark|null, 1: class-string<BookmarkCreated|BookmarkRemoved>|null} $result */
-        $result = self::newModel()->getConnection()->transaction(function () use ($pair, $meta) {
+        $result = self::transaction($connection, static function () use ($pair, $meta): array {
             [$bookmark, $created] = self::insert($pair, $meta);
 
             if ($bookmark === null) {
@@ -163,12 +188,12 @@ final class BookmarkManager
             // Refused because the pair had a bookmark: remove it, unless a
             // concurrent call already did. Either way the pair has none now.
             return self::delete($bookmark) ? [$bookmark, BookmarkRemoved::class] : [null, null];
-        }, self::ATTEMPTS);
+        });
 
         [$bookmark, $event] = $result;
 
         if ($bookmark !== null && $event !== null) {
-            Event::dispatch(new $event($bookmark, $bookmarker, $bookmarkable));
+            self::dispatch($connection, new $event($bookmark, $bookmarker, $bookmarkable));
         }
 
         return $event === BookmarkCreated::class ? $bookmark : null;
@@ -300,34 +325,40 @@ final class BookmarkManager
 
     /**
      * Whether the database refused a row because of a unique index.
+     *
+     * Decided from the SQLSTATE, the driver's error code and the driver's own
+     * text, never from the exception message, which also holds the statement's
+     * bindings: a key or type a user sent could otherwise make another error
+     * look like this one.
      */
     public static function isUniqueViolation(QueryException $exception): bool
     {
-        $errorInfo = is_array($exception->errorInfo) ? $exception->errorInfo : [];
-        $sqlState = isset($errorInfo[0]) && is_string($errorInfo[0]) ? $errorInfo[0] : (string) $exception->getCode();
-        $driverCode = $errorInfo[1] ?? null;
+        [$sqlState, $driverCode, $driverMessage] = self::driverError($exception);
 
-        // PostgreSQL: unique_violation.
-        if ($sqlState === '23505') {
-            return true;
-        }
-
-        // MySQL and MariaDB: ER_DUP_ENTRY, ER_DUP_ENTRY_WITH_KEY_NAME.
-        // SQL Server: duplicate key in a unique index or constraint.
-        if (in_array($driverCode, [1062, 1586, 2601, 2627], true)) {
-            return true;
-        }
-
-        // SQLite reports every constraint failure as code 19.
-        return str_contains($exception->getMessage(), 'UNIQUE constraint failed');
+        return match ($sqlState) {
+            // PostgreSQL: unique_violation.
+            '23505' => true,
+            // MySQL and MariaDB: ER_DUP_ENTRY, ER_DUP_ENTRY_WITH_KEY_NAME.
+            // SQL Server: duplicate key in a unique index or constraint.
+            // SQLite: SQLITE_CONSTRAINT (19, or SQLITE_CONSTRAINT_UNIQUE 2067 with
+            // extended codes), which covers every constraint, so its own text decides.
+            '23000' => in_array($driverCode, [1062, 1586, 2601, 2627], true)
+                || (in_array($driverCode, [19, 2067], true) && str_starts_with($driverMessage, 'UNIQUE constraint failed: ')),
+            default => false,
+        };
     }
 
     /**
      * Whether the database refused a row because of the pair's own unique
-     * index, {table}_unique_pair, rather than any other index on the table.
+     * index, {table}_unique_pair, rather than any other index on the table,
+     * read from the driver's error text where the database names the index,
+     * never from the values it quotes.
      *
-     * MySQL, MariaDB, PostgreSQL and SQL Server name the index in the message;
-     * SQLite lists its columns instead.
+     * MySQL and MariaDB end the text with the key name; PostgreSQL names the
+     * constraint on its first line, before the DETAIL line that quotes the
+     * values; SQL Server names it before "The duplicate key value is"; SQLite
+     * lists the index's columns and nothing else. A server whose messages are
+     * translated is not recognized here: the write falls back to a locking read.
      */
     public static function isPairViolation(QueryException $exception, Bookmark $bookmark): bool
     {
@@ -335,36 +366,73 @@ final class BookmarkManager
             return false;
         }
 
-        $message = $exception->getMessage();
+        [$sqlState, $driverCode, $driverMessage] = self::driverError($exception);
         $table = $bookmark->getTable();
+        $index = preg_quote($table.'_unique_pair', '/');
 
-        if (str_contains($message, $table.'_unique_pair')) {
-            return true;
+        if (in_array($driverCode, [1062, 1586], true)) {
+            return preg_match("/ for key '(?:[^'.]+\\.)?".$index."'\\z/", $driverMessage) === 1;
+        }
+
+        if ($sqlState === '23505') {
+            return preg_match('/\\AERROR:\\s+duplicate key value violates unique constraint "'.$index.'"(?:\\R|\\z)/', $driverMessage) === 1;
+        }
+
+        if (in_array($driverCode, [2601, 2627], true)) {
+            return preg_match("/\\A(?:\\[[^\\]]*\\])*(?:Violation of UNIQUE KEY constraint '".$index."'\\.|Cannot insert duplicate key row in object '[^']*' with unique index '".$index."'\\.)/", $driverMessage) === 1;
         }
 
         $qualified = $bookmark->getConnection()->getTablePrefix().$table.'.';
+        $columns = implode(', ', array_map(static function (string $column) use ($qualified): string {
+            return $qualified.$column;
+        }, ['bookmarkable_type', 'bookmarkable_id', 'bookmarker_type', 'bookmarker_id']));
 
-        return str_contains($message, 'UNIQUE constraint failed: '.$qualified.'bookmarkable_type, '.$qualified.'bookmarkable_id, '
-            .$qualified.'bookmarker_type, '.$qualified.'bookmarker_id');
+        return $driverMessage === 'UNIQUE constraint failed: '.$columns;
+    }
+
+    /**
+     * The SQLSTATE, the driver's error code and the driver's own error text,
+     * without the statement and bindings Laravel appends to the message.
+     *
+     * @return array{0: string, 1: int|string|null, 2: string}
+     */
+    private static function driverError(QueryException $exception): array
+    {
+        $errorInfo = is_array($exception->errorInfo) ? $exception->errorInfo : [];
+        $sqlState = isset($errorInfo[0]) && is_string($errorInfo[0]) ? $errorInfo[0] : (string) $exception->getCode();
+        $driverCode = isset($errorInfo[1]) && (is_int($errorInfo[1]) || is_string($errorInfo[1])) ? $errorInfo[1] : null;
+
+        if (isset($errorInfo[2]) && is_string($errorInfo[2])) {
+            return [$sqlState, $driverCode, $errorInfo[2]];
+        }
+
+        // No errorInfo: the driver's message, without PDO's "SQLSTATE[...]: ...: code " prefix.
+        $previous = $exception->getPrevious();
+        $message = $previous instanceof PDOException ? $previous->getMessage() : '';
+
+        return [$sqlState, $driverCode, (string) preg_replace('/\\ASQLSTATE\\[\\w+\\]: [^:]*: (?:\\d+ )?/', '', $message)];
     }
 
     /**
      * Create, replace, or keep the pair's bookmark, inside the write's transaction.
      *
      * @param  array{bookmarker_type: string, bookmarker_id: string, bookmarkable_type: string, bookmarkable_id: string}  $pair
+     * @param  bool|null  $exists  whether a read before the transaction found the pair; null when there was none
      * @return array{0: Bookmark, 1: class-string<BookmarkCreated|BookmarkUpdated>|null}
      */
-    private static function write(array $pair, ?stdClass $meta): array
+    private static function write(array $pair, ?stdClass $meta, ?bool $exists = null): array
     {
         // A SQLite transaction that reads first cannot wait for another writer
         // when it then writes: SQLite fails it at once ("database is locked").
-        // Inserting first takes the write lock before anything else.
-        $insertFirst = self::newModel()->getConnection()->getDriverName() === 'sqlite';
+        // Inserting first takes the write lock before anything else. The same
+        // goes for a pair a read before the transaction did not find.
+        $insertFirst = $exists === false || self::newModel()->getConnection()->getDriverName() === 'sqlite';
 
         for ($attempt = 1; $attempt <= self::ATTEMPTS; $attempt++) {
             // The first read may come from the transaction's snapshot. After a
-            // miss, a locking read returns the row as it is committed now.
-            $locked = $attempt > 1;
+            // miss, a locking read returns the row as it is committed now. A
+            // pair found before the transaction is read with a lock at once.
+            $locked = $attempt > 1 || $exists === true;
             $bookmark = $insertFirst && $attempt === 1 ? null : self::find($pair, $locked);
 
             if ($bookmark === null) {
@@ -409,15 +477,13 @@ final class BookmarkManager
             return [$bookmark, $bookmark->wasChanged() ? BookmarkUpdated::class : null];
         }
 
-        throw new RuntimeException(sprintf(
-            'The bookmark was deleted while it was being written, %d times in a row. Try again.', self::ATTEMPTS
-        ));
+        throw new RuntimeException(MessageTranslator::get('deleted_while_writing', ['attempts' => self::ATTEMPTS]));
     }
 
     /**
-     * Insert the pair's bookmark. When the pair's unique index refuses it,
-     * returns the row that holds the pair instead, read with a lock: null when
-     * a concurrent call deleted that row in the meantime.
+     * Insert the pair's bookmark. When a unique index refuses it, returns the
+     * row that holds the pair instead, read with a lock: null when the pair's
+     * own index refused it and a concurrent call deleted that row in the meantime.
      *
      * @param  array{bookmarker_type: string, bookmarker_id: string, bookmarkable_type: string, bookmarkable_id: string}  $pair
      * @return array{0: Bookmark|null, 1: bool} the bookmark, and whether this call created it
@@ -435,13 +501,25 @@ final class BookmarkManager
             // Inside a transaction, a savepoint keeps a refused insert from
             // aborting the transaction (PostgreSQL aborts it otherwise).
             $saved = $connection->transactionLevel() > 0
-                ? $connection->transaction(function () use ($bookmark) {
+                ? $connection->transaction(static function () use ($bookmark): bool {
                     return $bookmark->save();
                 })
                 : $bookmark->save();
         } catch (QueryException $exception) {
+            if (! self::isUniqueViolation($exception)) {
+                throw $exception;
+            }
+
+            $existing = self::find($pair, true);
+
+            if ($existing !== null) {
+                return [$existing, false];
+            }
+
+            // Refused by the pair's index, then deleted before it could be
+            // read: the caller tries again. Any other index is not ours to swallow.
             if (self::isPairViolation($exception, $bookmark)) {
-                return [self::find($pair, true), false];
+                return [null, false];
             }
 
             throw $exception;
@@ -525,11 +603,104 @@ final class BookmarkManager
         return (new Builder($bookmark->getConnection()->query()))->setModel($bookmark);
     }
 
+    /**
+     * @param  'created'|'updated'  $action
+     */
     private static function cancelled(string $action): RuntimeException
     {
-        return new RuntimeException(sprintf(
-            'A model event cancelled saving the bookmark, so it was not %s.', $action
-        ));
+        return new RuntimeException(MessageTranslator::get('save_cancelled_'.$action));
+    }
+
+    /**
+     * Run a write in a transaction on the connection, retried by Laravel on a
+     * concurrency error while no caller's transaction is open.
+     *
+     * @template T
+     *
+     * @param  Closure(): T  $callback
+     * @return T
+     */
+    private static function transaction(Connection $connection, Closure $callback): mixed
+    {
+        return $connection->transaction(static function () use ($callback) {
+            try {
+                return $callback();
+            } catch (QueryException $exception) {
+                throw self::asSerializationFailure($exception);
+            } catch (DeadlockException $exception) {
+                // Laravel 12.x releases that recognize error 1020 wrap it when it
+                // leaves a savepoint: rethrow it as the same serialization failure.
+                $previous = $exception->getPrevious();
+
+                if ($previous instanceof QueryException) {
+                    $failure = self::asSerializationFailure($previous);
+
+                    if ($failure !== $previous) {
+                        throw $failure;
+                    }
+                }
+
+                throw $exception;
+            }
+        }, self::ATTEMPTS);
+    }
+
+    /**
+     * MariaDB 11.6+ (innodb_snapshot_isolation) refuses a locking read of a row
+     * that changed after the transaction's snapshot with error 1020, and rolls
+     * the whole transaction back. Early Laravel 12 releases do not know that
+     * error, so they would roll back to a savepoint that no longer exists, and
+     * never retry; later ones recognize it from its message, with SQLSTATE HY000.
+     * Rethrown with SQLSTATE 40001 (serialization failure), Laravel treats it
+     * like a deadlock: it retries the package's own transaction, and hands it
+     * to a caller's transaction otherwise. The driver error stays in errorInfo.
+     */
+    public static function asSerializationFailure(QueryException $exception): QueryException
+    {
+        $errorInfo = is_array($exception->errorInfo) ? $exception->errorInfo : [];
+
+        // ER_CHECKREAD, decided from the driver's code, never from the message.
+        if (($errorInfo[0] ?? null) !== 'HY000' || ($errorInfo[1] ?? null) !== 1020) {
+            return $exception;
+        }
+
+        // The driver's own message: the exception's message also holds the
+        // statement and its bindings, which the new exception appends again.
+        $previous = $exception->getPrevious();
+        $message = $previous instanceof PDOException ? $previous->getMessage() : self::driverError($exception)[2];
+
+        $failure = new class($message, $exception, $errorInfo) extends PDOException
+        {
+            /**
+             * @param  array<mixed>  $errorInfo
+             */
+            public function __construct(string $message, QueryException $previous, array $errorInfo)
+            {
+                parent::__construct($message, 0, $previous);
+
+                $this->code = '40001';
+                $this->errorInfo = $errorInfo;
+            }
+        };
+
+        return new QueryException($exception->connectionName, $exception->getSql(), $exception->getBindings(), $failure);
+    }
+
+    /**
+     * Dispatch a package event once the outermost transaction on the connection
+     * commits (now, when none is open), unless events are off for this change.
+     */
+    private static function dispatch(Connection $connection, object $event): void
+    {
+        if (! EventSwitch::enabled()) {
+            return;
+        }
+
+        $dispatch = static function () use ($event): void {
+            Event::dispatch($event);
+        };
+
+        Container::getInstance()->make(Transactions::class)->afterCommit($connection, $dispatch);
     }
 
     /**
@@ -560,37 +731,65 @@ final class BookmarkManager
     private static function endpoint(Model $model, string $side): array
     {
         if (! $model->exists) {
-            throw new InvalidArgumentException(sprintf(
-                'The %s [%s] is not saved: save it before it bookmarks or is bookmarked.', $side, get_class($model)
-            ));
+            throw new InvalidArgumentException(MessageTranslator::get('unsaved_model', [
+                'side' => self::side($side), 'model' => get_class($model),
+            ]));
         }
 
         $key = self::key($model);
 
         if ($key === null) {
-            throw new InvalidArgumentException(sprintf(
-                'The %s [%s] has no usable primary key.', $side, get_class($model)
-            ));
+            throw new InvalidArgumentException(MessageTranslator::get('missing_key', [
+                'side' => self::side($side), 'model' => get_class($model),
+            ]));
         }
 
         if (mb_strlen($key) > self::KEY_LENGTH) {
-            throw new InvalidArgumentException(sprintf(
-                'The key of the %s [%s] is %d characters long; the bookmarks table stores keys of up to %d characters.',
-                $side, get_class($model), mb_strlen($key), self::KEY_LENGTH
-            ));
+            throw new InvalidArgumentException(MessageTranslator::get('key_too_long', [
+                'side' => self::side($side), 'model' => get_class($model),
+                'length' => mb_strlen($key), 'max' => self::KEY_LENGTH,
+            ]));
         }
 
         $type = $model->getMorphClass();
 
         if (mb_strlen($type) > self::TYPE_LENGTH) {
-            throw new InvalidArgumentException(sprintf(
-                'The morph type of the %s [%s] is %d characters long; the bookmarks table stores types of up to %d characters. '
-                .'Register a shorter alias with Relation::morphMap().',
-                $side, get_class($model), mb_strlen($type), self::TYPE_LENGTH
-            ));
+            throw new InvalidArgumentException(MessageTranslator::get('type_too_long', [
+                'side' => self::side($side), 'model' => get_class($model),
+                'length' => mb_strlen($type), 'max' => self::TYPE_LENGTH,
+            ]));
         }
 
         return [$type, $key];
+    }
+
+    /**
+     * Whether the connection talks to MariaDB: through the `mariadb` driver, or
+     * through the `mysql` driver, which still connects to a MariaDB server.
+     */
+    private static function isMariaDb(Connection $connection): bool
+    {
+        $driver = $connection->getDriverName();
+
+        if ($driver === 'mariadb') {
+            return true;
+        }
+
+        if ($driver !== 'mysql') {
+            return false;
+        }
+
+        $version = $connection->getPdo()->getAttribute(PDO::ATTR_SERVER_VERSION);
+
+        return is_string($version) && stripos($version, 'mariadb') !== false;
+    }
+
+    /**
+     * The translated name of a side, for messages.
+     */
+    private static function side(string $side): string
+    {
+        return MessageTranslator::get('side_'.$side);
     }
 
     /**

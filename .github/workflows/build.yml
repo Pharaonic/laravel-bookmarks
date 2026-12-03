@@ -185,7 +185,7 @@ jobs:
         dependency-versions: highest
     - name: Run tests
       env:
-        BOOKMARKS_DB: ${{ matrix.database == 'pgsql' && 'pgsql' || 'mysql' }}
+        BOOKMARKS_DB: ${{ matrix.database }}
         BOOKMARKS_DB_HOST: 127.0.0.1
         BOOKMARKS_DB_PORT: ${{ matrix.database == 'mysql' && '3306' || (matrix.database == 'mariadb' && '3307' || '5432') }}
         BOOKMARKS_DB_DATABASE: bookmarks
