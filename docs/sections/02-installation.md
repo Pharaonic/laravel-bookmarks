@@ -46,6 +46,14 @@ php artisan vendor:publish --tag=bookmarks-config
 
 The file is published to `config/pharaonic/bookmarks.php`.
 
+### Publish Translations
+
+Exception messages come in English and Arabic and follow the application locale. To change them, publish the translations and edit `lang/vendor/bookmarks/{locale}/messages.php` (the application's `lang_path()`):
+
+```bash title="Terminal" no-line-numbers
+php artisan vendor:publish --tag=bookmarks-translations
+```
+
 :::success Installation Complete
 You're all set! Add `CanBookmark` and `HasBookmarks` to your models, as [Basic Usage](#basic-usage) shows.
 :::

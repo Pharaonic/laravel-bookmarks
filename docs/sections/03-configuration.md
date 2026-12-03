@@ -6,6 +6,7 @@ Every setting is optional. Publish the file with `php artisan vendor:publish --t
 return [
     'table' => 'bookmarks',
     'model' => \Pharaonic\Laravel\Bookmarks\Models\Bookmark::class,
+    'events' => true,
     'cleanup_on_delete' => true,
 ];
 ```
@@ -14,6 +15,7 @@ return [
 | --- | --- | --- |
 | `pharaonic.bookmarks.table` | `bookmarks` | The table the migration creates and the `Bookmark` model uses. |
 | `pharaonic.bookmarks.model` | `Pharaonic\Laravel\Bookmarks\Models\Bookmark` | The model the package reads, writes and returns: the package model or a subclass. See [Custom Bookmark Model](#custom-model). |
+| `pharaonic.bookmarks.events` | `true` | Dispatch `BookmarkCreated`, `BookmarkUpdated` and `BookmarkRemoved` once each change commits. See [Events](#events). |
 | `pharaonic.bookmarks.cleanup_on_delete` | `true` | Delete a model's bookmarks when the model is deleted. See [Deletes and Soft Deletes](#deletion-and-soft-deletes). |
 
 ### Changing the table name
