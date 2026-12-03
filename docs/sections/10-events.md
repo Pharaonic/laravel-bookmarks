@@ -1,6 +1,6 @@
 ## Events
 
-The package dispatches three events, only when a call actually changed the table:
+The package dispatches three events, only when a call actually changed the table, and only once that change is committed:
 
 | Event | Dispatched by | Not dispatched |
 | --- | --- | --- |
@@ -37,7 +37,47 @@ protected $listen = [
 
 ### When listeners run
 
-Each write runs in a short transaction of its own, and the event is dispatched right after it. When you bookmark inside your own database transaction, the package's transaction is a savepoint in yours, so listeners run before your transaction commits, and a rollback afterwards does not take the event back. Make a listener that must only see committed bookmarks a queued listener dispatched after your transaction, or call the package outside it.
+Outside a transaction, each write runs in a short transaction of its own, and the event is dispatched right after it commits.
+
+Inside your own database transaction, the event waits for the **outermost** transaction on the bookmark model's connection to commit. A nested `DB::transaction()` that commits is not enough, and a rollback of your transaction (or of the savepoint the change was made in) drops the event, so listeners only ever see bookmarks that are stored:
+
+```php
+DB::transaction(function () use ($user, $post) {
+    $user->bookmark($post);   // stored, BookmarkCreated not dispatched yet
+    // ...
+});                           // committed: BookmarkCreated is dispatched now
+
+DB::transaction(function () use ($user, $post) {
+    $user->unbookmark($post);
+    throw new Exception();    // rolled back: no BookmarkRemoved
+});
+```
+
+### Turning events off
+
+Set `events` to `false` to dispatch none of the three events:
+
+```php title="config/pharaonic/bookmarks.php"
+'events' => false,
+```
+
+To silence them for some calls only, run those calls inside `Bookmark::withoutBookmarkEvents()`. It returns what the callback returns:
+
+```php
+use Pharaonic\Laravel\Bookmarks\Models\Bookmark;
+
+$count = Bookmark::withoutBookmarkEvents(function () use ($user, $posts) {
+    foreach ($posts as $post) {
+        $user->bookmark($post, ['imported' => true]);
+    }
+
+    return $posts->count();
+});
+```
+
+- Scopes nest, and the previous state comes back even when the callback throws.
+- A change made inside the scope stays silent when its transaction commits after the scope ended.
+- Only the package's three events are silenced: the `Bookmark` model's own Eloquent events and every other event are dispatched as usual. Eloquent's `Model::withoutEvents()` is a different method, for model events.
 
 ### Model events
 
