@@ -4,13 +4,13 @@
 
 The `bookmarks_unique_pair` index on (`bookmarkable_type`, `bookmarkable_id`, `bookmarker_type`, `bookmarker_id`) is what keeps a pair to one row. When `bookmark()` tries to insert a pair that already has a row, the index refuses the insert, and the call reads that row and continues with it: it replaces the metadata you passed, or returns the row unchanged.
 
-Only a refusal by that index counts as "already bookmarked". Every other database error is thrown: a missing table, a lost connection, or a unique index of your own that refused the row.
+Only a refusal by that index, or a unique violation while the pair's row exists, counts as "already bookmarked". Every other database error is thrown: a missing table, a lost connection, or a unique index of your own that refused the row. The package tells these apart from the SQLSTATE, the driver's error code and the driver's own error text, never from the exception message, which also holds the values of the statement: a key or morph type that quotes an index name cannot change the result.
 
 ### Transactions and retries
 
-Each write runs in a transaction on the bookmark model's connection. Inside it, the insert runs in a savepoint, so a refused insert doesn't abort the transaction on PostgreSQL, and a row is locked (`FOR UPDATE`) before its metadata is compared and replaced, so a concurrent delete cannot slip in between. On MySQL, whose transactions read from a snapshot, that locking read also finds a row another request committed after your transaction started.
+Each write runs in a transaction on the bookmark model's connection. Inside it, the insert runs in a savepoint, so a refused insert doesn't abort the transaction on PostgreSQL, and a row is locked (`FOR UPDATE`) before its metadata is compared and replaced, so a concurrent delete cannot slip in between. On MySQL, whose transactions read from a snapshot, that locking read also finds a row another request committed after your transaction started. On MariaDB the package looks the pair up before its transaction and then only inserts or reads with a lock, because MariaDB 11.6+ refuses a locking read of a row that changed after the transaction's snapshot.
 
-When the database rolls a statement back to break a deadlock, or SQLite reports that the database is locked, Laravel runs the package's transaction again, up to three times, so the call still returns its normal result. Inside your own transaction the database has already rolled your whole transaction back, so the error reaches you; run your transaction with retries:
+When the database rolls a statement back to break a deadlock, MariaDB refuses a locking read because the row changed after the transaction's snapshot (error 1020, MariaDB 11.6+ with `innodb_snapshot_isolation`), or SQLite reports that the database is locked, Laravel runs the package's transaction again, up to three times, so the call still returns its normal result. Inside your own transaction the database has already rolled your whole transaction back, so the error reaches you; run your transaction with retries:
 
 ```php
 DB::transaction(function () use ($user, $post) {
@@ -18,6 +18,8 @@ DB::transaction(function () use ($user, $post) {
     // ...
 }, 3);
 ```
+
+MariaDB's error 1020 reaches you as a `QueryException` with the code `40001` (serialization failure), so Laravel's retries treat it like a deadlock; `$exception->errorInfo[1]` is still `1020`.
 
 ### Concurrent writes of the same pair
 
@@ -42,4 +44,4 @@ What is not: two toggles of the same pair at the same moment don't simply cancel
 
 ### Tested databases
 
-The test suite runs on SQLite, MySQL 8.4 and PostgreSQL 16, including tests that start several PHP processes, each with its own connection, bookmarking with different metadata, unbookmarking or toggling the same pair at the same moment. On SQLite the database file serializes those writes; MySQL and PostgreSQL run them in parallel.
+The test suite runs on SQLite, MySQL 8.4, MariaDB 11 and PostgreSQL 16, including tests that start several PHP processes, each with its own connection, bookmarking with different metadata, unbookmarking or toggling the same pair at the same moment. On SQLite the database file serializes those writes; MySQL, MariaDB and PostgreSQL run them in parallel.

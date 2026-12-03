@@ -37,6 +37,7 @@
 | `bookmarkable()` | `MorphTo` | The model that was bookmarked. |
 | `whereBookmarker(Model $bookmarker)` | scope | Bookmarks kept by the model. Matches nothing for an unsaved model. |
 | `whereBookmarkable(Model $bookmarkable)` | scope | Bookmarks of the model. Matches nothing for an unsaved model. |
+| `Bookmark::withoutBookmarkEvents(callable $callback)` | `mixed` | Runs the callback without the package's events for the changes it makes; returns the callback's result. |
 | `meta` | `BookmarkMeta` | The metadata. Assign an array, `stdClass` or `BookmarkMeta` to replace it; null when the column was not selected. |
 | `id` | `int` | Primary key. |
 | `bookmarker_type`, `bookmarkable_type` | `string` | `getMorphClass()` of each end, up to 191 characters. |
@@ -62,9 +63,11 @@
 
 | Event | Properties | Dispatched |
 | --- | --- | --- |
-| `Pharaonic\Laravel\Bookmarks\Events\BookmarkCreated` | `Bookmark $bookmark`, `Model $bookmarker`, `Model $bookmarkable` | After a call inserted a bookmark. |
-| `Pharaonic\Laravel\Bookmarks\Events\BookmarkUpdated` | `Bookmark $bookmark`, `Model $bookmarker`, `Model $bookmarkable` | After a call replaced the metadata with different metadata. |
-| `Pharaonic\Laravel\Bookmarks\Events\BookmarkRemoved` | `Bookmark $bookmark`, `Model $bookmarker`, `Model $bookmarkable` | After a call deleted a bookmark (not on cleanup). |
+| `Pharaonic\Laravel\Bookmarks\Events\BookmarkCreated` | `Bookmark $bookmark`, `Model $bookmarker`, `Model $bookmarkable` | After a call inserted a bookmark and the outermost transaction committed. |
+| `Pharaonic\Laravel\Bookmarks\Events\BookmarkUpdated` | `Bookmark $bookmark`, `Model $bookmarker`, `Model $bookmarkable` | After a call replaced the metadata with different metadata and the outermost transaction committed. |
+| `Pharaonic\Laravel\Bookmarks\Events\BookmarkRemoved` | `Bookmark $bookmark`, `Model $bookmarker`, `Model $bookmarkable` | After a call deleted a bookmark (not on cleanup) and the outermost transaction committed. |
+
+None is dispatched for a rolled-back change, with `events` off, or inside `Bookmark::withoutBookmarkEvents()`.
 
 ### Exceptions
 
@@ -74,7 +77,9 @@
 | `UnexpectedValueException` | reading `meta`; every call | A stored value is not a JSON object; `pharaonic.bookmarks.model` is not a `Bookmark` class. |
 | `LogicException` | writing to a `BookmarkMeta` | Always: metadata is read-only. |
 | `RuntimeException` | `bookmark()`, `bookmarkBy()`, `toggleBookmark()` | A model event cancelled the save, or the row kept being deleted while it was written. |
-| `Illuminate\Database\QueryException` | every method | Any database error other than the pair's own unique index refusing a duplicate. |
+| `Illuminate\Database\QueryException` | every method | Any database error other than the pair's own unique index refusing a duplicate. MariaDB's snapshot conflict (error 1020) has the code `40001`. |
+
+Messages follow the application locale (English and Arabic, namespace `bookmarks`).
 
 ### Configuration and publish tags
 
@@ -82,10 +87,12 @@
 | --- | --- |
 | `pharaonic.bookmarks.table` | `bookmarks` |
 | `pharaonic.bookmarks.model` | `Pharaonic\Laravel\Bookmarks\Models\Bookmark` |
+| `pharaonic.bookmarks.events` | `true` |
 | `pharaonic.bookmarks.cleanup_on_delete` | `true` |
 
 | Tag | Publishes |
 | --- | --- |
 | `bookmarks-config`, `pharaonic-config` | `config/pharaonic/bookmarks.php` |
 | `bookmarks-migrations`, `pharaonic-migrations` | `database/migrations/2026_11_13_000001_create_pharaonic_bookmarks_table.php` |
-| `laravel-bookmarks`, `pharaonic` | both |
+| `bookmarks-translations`, `pharaonic-translations` | `resources/lang/vendor/bookmarks` |
+| `laravel-bookmarks`, `pharaonic` | all three |
