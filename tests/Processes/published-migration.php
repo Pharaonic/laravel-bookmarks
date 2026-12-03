@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 /*
  * Publishes the migration and runs it, in a process of its own: a PHP
  * process can declare the migration class from one file only, and an

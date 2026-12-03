@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 use Illuminate\Support\Collection;
 use Pharaonic\Laravel\Bookmarks\Support\MetaNormalizer;
 use Pharaonic\Laravel\Bookmarks\ValueObjects\BookmarkMeta;
