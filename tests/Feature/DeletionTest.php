@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 use Pharaonic\Laravel\Bookmarks\Models\Bookmark;
 use Pharaonic\Laravel\Bookmarks\Tests\Fixtures\Bot;
 use Pharaonic\Laravel\Bookmarks\Tests\Fixtures\Post;
