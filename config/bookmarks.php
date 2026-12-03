@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 return [
 
     /*
@@ -28,6 +30,19 @@ return [
     */
 
     'model' => \Pharaonic\Laravel\Bookmarks\Models\Bookmark::class,
+
+    /*
+    |--------------------------------------------------------------------------
+    | Events
+    |--------------------------------------------------------------------------
+    |
+    | Dispatch BookmarkCreated, BookmarkUpdated and BookmarkRemoved once each
+    | change commits. Turn this off to dispatch none; wrap calls in
+    | Bookmark::withoutBookmarkEvents() to silence them for those calls only.
+    |
+    */
+
+    'events' => true,
 
     /*
     |--------------------------------------------------------------------------
