@@ -32,12 +32,18 @@ use UnexpectedValueException;
  * The one place that reads and writes bookmarks, shared by CanBookmark and HasBookmarks.
  *
  * Every write runs in a transaction on the bookmark model's connection. Outside
- * a caller's transaction, Laravel runs it again when the database reports a
- * deadlock, a snapshot conflict (MariaDB error 1020) or a locked SQLite file,
- * up to ATTEMPTS times; inside one, the error goes to the caller, because the
- * database already rolled the caller's transaction back. Events are dispatched
- * once the outermost transaction on that connection commits, and dropped when
- * it rolls back.
+ * a caller's transaction, it runs again in a new one, after a short jittered
+ * pause, when the database reports a deadlock, a lock wait timeout, a snapshot
+ * conflict (MariaDB error 1020) or a busy or locked SQLite file, recognized
+ * from the driver's error (see isConcurrencyError()), and when the pair's
+ * unique index refused its insert (see write()): ATTEMPTS runs at most, one
+ * budget for all of them. Laravel is not asked to retry (no attempts are passed
+ * to transaction()): which errors it retries differs between its lines, and it
+ * matches them in the message, which holds the bindings. Inside a caller's
+ * transaction, the error goes to the caller, because the database already
+ * rolled the caller's transaction back. Events are dispatched once the
+ * outermost transaction on that connection commits, and dropped when it
+ * rolls back.
  *
  * @internal
  */
@@ -54,9 +60,12 @@ final class BookmarkManager
     public const KEY_LENGTH = 64;
 
     /**
-     * How many times a write runs when a concurrent request keeps getting in its way.
+     * How many times a write runs, at most, when concurrent requests keep
+     * getting in its way: one budget shared by every retried database error
+     * and every new transaction after a refused insert. Also how many times
+     * a write reads again, inside one transaction, a pair that vanishes under it.
      */
-    private const ATTEMPTS = 3;
+    private const ATTEMPTS = 5;
 
     /**
      * The configured bookmark model class.
@@ -116,13 +125,29 @@ final class BookmarkManager
         $exists = $connection->transactionLevel() === 0 && self::isMariaDb($connection)
             ? self::find($pair) !== null
             : null;
+        $owned = self::ownsTransaction($connection);
         $runs = 0;
 
-        /** @var array{0: Bookmark, 1: class-string<BookmarkCreated|BookmarkUpdated>|null} $result */
-        $result = self::transaction($connection, static function () use ($pair, $meta, $exists, &$runs): array {
-            // A run after a conflict with a concurrent writer most likely finds the pair.
-            return self::write($pair, $meta, $runs++ === 0 || $exists === null ? $exists : true);
-        });
+        do {
+            /** @var array{0: Bookmark, 1: class-string<BookmarkCreated|BookmarkUpdated>|null}|null $result */
+            $result = self::transaction($connection, $runs, static function () use ($pair, $meta, $owned, &$exists): ?array {
+                $result = self::write($pair, $meta, $exists, $owned);
+
+                if (is_bool($result)) {
+                    // The write ended its transaction early (see write()), and
+                    // says whether the next one should expect the pair.
+                    $exists = $result;
+
+                    return null;
+                }
+
+                return $result;
+            });
+        } while ($result === null && $runs < self::ATTEMPTS);
+
+        if ($result === null) {
+            throw self::vanished();
+        }
 
         [$bookmark, $event] = $result;
 
@@ -145,7 +170,8 @@ final class BookmarkManager
         }
 
         $connection = $bookmark->getConnection();
-        $deleted = (bool) self::transaction($connection, static function () use ($bookmark): bool {
+        $runs = 0;
+        $deleted = (bool) self::transaction($connection, $runs, static function () use ($bookmark): bool {
             return self::delete($bookmark);
         });
 
@@ -161,7 +187,8 @@ final class BookmarkManager
      * it exists. Returns the new bookmark, or null when the pair has none now.
      *
      * The insert comes first, so the unique index rather than a read decides
-     * which branch runs.
+     * which branch runs. When the pair's index refuses it in the package's own
+     * transaction, the row is removed in a new one, as write() explains.
      *
      * @param  array<mixed>|stdClass|\Pharaonic\Laravel\Bookmarks\ValueObjects\BookmarkMeta|null  $meta
      */
@@ -171,24 +198,42 @@ final class BookmarkManager
         $pair = self::pair($bookmarker, $bookmarkable);
 
         $connection = self::newModel()->getConnection();
+        $owned = self::ownsTransaction($connection);
+        $runs = 0;
+        $refused = false;
 
-        /** @var array{0: Bookmark|null, 1: class-string<BookmarkCreated|BookmarkRemoved>|null} $result */
-        $result = self::transaction($connection, static function () use ($pair, $meta): array {
-            [$bookmark, $created] = self::insert($pair, $meta);
+        do {
+            /** @var array{0: Bookmark|null, 1: class-string<BookmarkCreated|BookmarkRemoved>|null}|null $result */
+            $result = self::transaction($connection, $runs, static function () use ($pair, $meta, $owned, &$runs, &$refused): ?array {
+                if ($refused) {
+                    // The new transaction after the refusal: its first read locks the row.
+                    $bookmark = self::find($pair, true);
+                } else {
+                    // On the last run there is no new transaction to come: the row is read here and then.
+                    $end = $owned && $runs < self::ATTEMPTS;
+                    [$bookmark, $created] = self::insert($pair, $meta, ! $end);
 
-            if ($bookmark === null) {
-                // Refused, and a concurrent call already deleted the row.
-                return [null, null];
-            }
+                    if ($created) {
+                        return [$bookmark, BookmarkCreated::class];
+                    }
 
-            if ($created) {
-                return [$bookmark, BookmarkCreated::class];
-            }
+                    if ($bookmark === null && $end) {
+                        $refused = true;
 
-            // Refused because the pair had a bookmark: remove it, unless a
-            // concurrent call already did. Either way the pair has none now.
-            return self::delete($bookmark) ? [$bookmark, BookmarkRemoved::class] : [null, null];
-        });
+                        return null;
+                    }
+                }
+
+                if ($bookmark === null) {
+                    // Refused, and a concurrent call already deleted the row.
+                    return [null, null];
+                }
+
+                // Refused because the pair had a bookmark: remove it, unless a
+                // concurrent call already did. Either way the pair has none now.
+                return self::delete($bookmark) ? [$bookmark, BookmarkRemoved::class] : [null, null];
+            });
+        } while ($result === null);
 
         [$bookmark, $event] = $result;
 
@@ -416,11 +461,24 @@ final class BookmarkManager
     /**
      * Create, replace, or keep the pair's bookmark, inside the write's transaction.
      *
+     * When the write owns its transaction ($owned), it never waits for a lock
+     * while it holds one that another writer of the pair may wait for: when
+     * the pair's unique index refuses the insert, it returns true, and when a
+     * locking read misses the pair, false. bookmark() then commits the empty
+     * transaction and runs the write again in a new one, whose first statement
+     * is a locking read (true) or the insert (false). On MySQL and MariaDB the
+     * refused insert leaves a shared lock on the row that won, and a locking
+     * read that misses leaves a gap lock: several calls that each then ask for
+     * the exclusive lock, or insert into the gap, deadlock one another. Inside
+     * a caller's transaction no lock can be let go, so the write goes on there
+     * and then, as on SQLite, where the refused insert already holds the
+     * database's write lock.
+     *
      * @param  array{bookmarker_type: string, bookmarker_id: string, bookmarkable_type: string, bookmarkable_id: string}  $pair
-     * @param  bool|null  $exists  whether a read before the transaction found the pair; null when there was none
-     * @return array{0: Bookmark, 1: class-string<BookmarkCreated|BookmarkUpdated>|null}
+     * @param  bool|null  $exists  whether the pair most likely exists: a read before the transaction found it, or an earlier run met it; null when unknown
+     * @return array{0: Bookmark, 1: class-string<BookmarkCreated|BookmarkUpdated>|null}|bool the bookmark and the event, or whether the next transaction should expect the pair
      */
-    private static function write(array $pair, ?stdClass $meta, ?bool $exists = null): array
+    private static function write(array $pair, ?stdClass $meta, ?bool $exists, bool $owned): array|bool
     {
         // A SQLite transaction that reads first cannot wait for another writer
         // when it then writes: SQLite fails it at once ("database is locked").
@@ -435,11 +493,20 @@ final class BookmarkManager
             $locked = $attempt > 1 || $exists === true;
             $bookmark = $insertFirst && $attempt === 1 ? null : self::find($pair, $locked);
 
-            if ($bookmark === null) {
-                [$bookmark, $created] = self::insert($pair, $meta ?? new stdClass);
+            if ($bookmark === null && $locked && $owned) {
+                return false;
+            }
 
-                // Refused, then deleted before it could be read: try again.
+            if ($bookmark === null) {
+                [$bookmark, $created] = self::insert($pair, $meta ?? new stdClass, ! $owned);
+
                 if ($bookmark === null) {
+                    // Refused by the pair's index: end the transaction (see above).
+                    if ($owned) {
+                        return true;
+                    }
+
+                    // Refused, then deleted before it could be read: try again.
                     continue;
                 }
 
@@ -460,6 +527,10 @@ final class BookmarkManager
                 $bookmark = self::find($pair, true);
 
                 if ($bookmark === null) {
+                    if ($owned) {
+                        return false;
+                    }
+
                     continue;
                 }
             }
@@ -477,20 +548,22 @@ final class BookmarkManager
             return [$bookmark, $bookmark->wasChanged() ? BookmarkUpdated::class : null];
         }
 
-        throw new RuntimeException(MessageTranslator::get('deleted_while_writing', ['attempts' => self::ATTEMPTS]));
+        throw self::vanished();
     }
 
     /**
      * Insert the pair's bookmark. When a unique index refuses it, returns the
      * row that holds the pair instead, read with a lock: null when the pair's
      * own index refused it and a concurrent call deleted that row in the meantime.
+     * Without $read, a refusal by the pair's own index returns null at once,
+     * and the row is not read.
      *
      * @param  array{bookmarker_type: string, bookmarker_id: string, bookmarkable_type: string, bookmarkable_id: string}  $pair
      * @return array{0: Bookmark|null, 1: bool} the bookmark, and whether this call created it
      *
      * @throws QueryException when the insert fails for any other reason, such as another unique index
      */
-    private static function insert(array $pair, stdClass $meta): array
+    private static function insert(array $pair, stdClass $meta, bool $read = true): array
     {
         $bookmark = self::newModel();
         $bookmark->forceFill($pair);
@@ -508,6 +581,10 @@ final class BookmarkManager
         } catch (QueryException $exception) {
             if (! self::isUniqueViolation($exception)) {
                 throw $exception;
+            }
+
+            if (! $read && self::isPairViolation($exception, $bookmark)) {
+                return [null, false];
             }
 
             $existing = self::find($pair, true);
@@ -612,37 +689,103 @@ final class BookmarkManager
     }
 
     /**
-     * Run a write in a transaction on the connection, retried by Laravel on a
-     * concurrency error while no caller's transaction is open.
+     * Run a write in a transaction on the connection, and again in a new one
+     * while it fails with a concurrency error (see isConcurrencyError()), no
+     * caller's transaction is open, and fewer than ATTEMPTS runs were counted
+     * in $runs. $runs counts every run, and is shared with the caller's own
+     * new transactions. Every run after a failed one waits a short, growing,
+     * jittered pause, so racing writers stop colliding.
      *
      * @template T
      *
      * @param  Closure(): T  $callback
      * @return T
+     *
+     * @throws PDOException when the error is not retried
      */
-    private static function transaction(Connection $connection, Closure $callback): mixed
+    private static function transaction(Connection $connection, int &$runs, Closure $callback): mixed
     {
-        return $connection->transaction(static function () use ($callback) {
+        while (true) {
+            $runs++;
+
             try {
-                return $callback();
-            } catch (QueryException $exception) {
-                throw self::asSerializationFailure($exception);
-            } catch (DeadlockException $exception) {
-                // Laravel recognizes error 1020 and wraps it when it leaves a
-                // savepoint: rethrow it as the same serialization failure.
-                $previous = $exception->getPrevious();
+                return $connection->transaction(static function () use ($callback) {
+                    try {
+                        return $callback();
+                    } catch (QueryException $exception) {
+                        throw self::asSerializationFailure($exception);
+                    } catch (DeadlockException $exception) {
+                        // Laravel recognizes error 1020 and wraps it when it leaves a
+                        // savepoint: rethrow it as the same serialization failure.
+                        $previous = $exception->getPrevious();
 
-                if ($previous instanceof QueryException) {
-                    $failure = self::asSerializationFailure($previous);
+                        if ($previous instanceof QueryException) {
+                            $failure = self::asSerializationFailure($previous);
 
-                    if ($failure !== $previous) {
-                        throw $failure;
+                            if ($failure !== $previous) {
+                                throw $failure;
+                            }
+                        }
+
+                        throw $exception;
                     }
+                });
+            } catch (PDOException $exception) {
+                if ($runs >= self::ATTEMPTS || $connection->transactionLevel() > 0 || ! self::isConcurrencyError($exception)) {
+                    throw $exception;
                 }
-
-                throw $exception;
             }
-        }, self::ATTEMPTS);
+
+            usleep(random_int(5000, 20000) * $runs);
+        }
+    }
+
+    /**
+     * Whether the database refused a statement because of a concurrent
+     * transaction, so the whole transaction may run again: a deadlock or
+     * serialization failure (SQLSTATE 40001 or 40P01, MySQL and MariaDB 1213),
+     * a lock wait timeout (1205), MariaDB's snapshot conflict (1020), or a busy
+     * or locked SQLite database (5, 6). Read from errorInfo only, never from the
+     * message, which quotes the bindings. An exception that wraps a
+     * QueryException, such as Laravel's DeadlockException, is read through it.
+     */
+    public static function isConcurrencyError(PDOException $exception): bool
+    {
+        $query = $exception instanceof QueryException ? $exception : $exception->getPrevious();
+
+        if (! $query instanceof QueryException) {
+            return false;
+        }
+
+        [$sqlState, $driverCode] = self::driverError($query);
+        $code = is_int($driverCode) || (is_string($driverCode) && ctype_digit($driverCode)) ? (int) $driverCode : null;
+
+        if ($sqlState === '40001' || $sqlState === '40P01') {
+            return true;
+        }
+
+        if (in_array($code, [1020, 1205, 1213], true)) {
+            return true;
+        }
+
+        // SQLite: SQLITE_BUSY and SQLITE_LOCKED. No other driver reports these codes.
+        return $sqlState === 'HY000' && in_array($code, [5, 6], true);
+    }
+
+    /**
+     * Whether a write opens the outermost transaction itself, so it may end
+     * that transaction after a refused insert and go on in a new one (see
+     * write()). Not on SQLite, where the refused insert already holds the
+     * database's write lock, so reading the row there and then cannot deadlock.
+     */
+    private static function ownsTransaction(Connection $connection): bool
+    {
+        return $connection->transactionLevel() === 0 && $connection->getDriverName() !== 'sqlite';
+    }
+
+    private static function vanished(): RuntimeException
+    {
+        return new RuntimeException(MessageTranslator::get('deleted_while_writing', ['attempts' => self::ATTEMPTS]));
     }
 
     /**
@@ -651,9 +794,9 @@ final class BookmarkManager
      * the whole transaction back. Laravel 13 recognizes that error from its
      * message but keeps SQLSTATE HY000; the package rethrows it with SQLSTATE
      * 40001 (serialization failure), as on its earlier lines, so callers get
-     * the same exception everywhere. Laravel retries the package's own
-     * transaction, and hands it to a caller's transaction otherwise. The
-     * driver error stays in errorInfo.
+     * the same exception everywhere. Laravel hands it to a caller's
+     * transaction like a deadlock; the package runs its own transaction again
+     * (see transaction()). The driver error stays in errorInfo.
      */
     public static function asSerializationFailure(QueryException $exception): QueryException
     {
