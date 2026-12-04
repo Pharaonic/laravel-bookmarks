@@ -2,6 +2,30 @@
 
 All notable changes to this project are documented here.
 
+## 8.1.0 - Unreleased
+
+### Added
+
+- `events` configuration option (default `true`) to turn off `BookmarkCreated`, `BookmarkUpdated` and `BookmarkRemoved`.
+- `Bookmark::withoutBookmarkEvents()` to run calls without the package's events; scopes nest and restore their state when the callback throws.
+- English and Arabic translations for every exception message, in the `bookmarks` namespace, published with the `bookmarks-translations` and `pharaonic-translations` tags.
+
+### Changed
+
+- Inside a database transaction, the package's events wait for the outermost transaction on the bookmark connection to commit, and are dropped when it rolls back. They used to be dispatched before the caller's transaction committed.
+- `declare(strict_types=1)` in every PHP file, and native return types on the internal relation class and the migration.
+- `illuminate/container` is now a declared requirement, because the package uses the container directly.
+
+### Fixed
+
+- Database errors are classified from the SQLSTATE, the driver's error code and the driver's own text, never from the exception message, which includes the statement's bindings: a stored key or morph type quoting `UNIQUE constraint failed` or the `{table}_unique_pair` index name can no longer make another unique index's violation pass as "already bookmarked" and be retried.
+- Concurrent writes of the same pair on MariaDB 11.6+ (`innodb_snapshot_isolation`) no longer fail with error 1020: the conflict is retried like a deadlock, and reaches a caller's transaction as a `QueryException` with the code `40001`.
+
+### Compatibility
+
+- Behavior changes from 8.0.x: event timing inside transactions, the `40001` code for MariaDB snapshot conflicts, and translated messages (English text unchanged). See the upgrade guide.
+- CI now runs MariaDB 11 next to MySQL 8.4 and PostgreSQL 16, inside the required quality gate.
+
 ## 8.0.0 - 2026-11-13
 
 First release of the Laravel 8 line, built from 7.0.0.
