@@ -1,9 +1,12 @@
 <?php
 
+declare(strict_types=1);
+
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Schema;
 use Pharaonic\Laravel\Bookmarks\Support\BookmarkManager;
+use Pharaonic\Laravel\Bookmarks\Support\MessageTranslator;
 
 /**
  * One row per bookmarker and bookmarkable pair. The ids are strings, so
@@ -16,24 +19,18 @@ class CreatePharaonicBookmarksTable extends Migration
 {
     /**
      * Run the migrations.
-     *
-     * @return void
      */
-    public function up()
+    public function up(): void
     {
         $model = BookmarkManager::newModel();
         $name = $model->getTable();
         $schema = Schema::connection($model->getConnectionName());
 
         if ($schema->hasTable($name)) {
-            throw new RuntimeException(sprintf(
-                'The [%s] table already exists, so pharaonic/laravel-bookmarks cannot create it. '
-                .'Set pharaonic.bookmarks.table to another name, or move the existing table out of the way.',
-                $name
-            ));
+            throw new RuntimeException(MessageTranslator::get('table_exists', ['table' => $name]));
         }
 
-        $schema->create($name, function (Blueprint $table) use ($name) {
+        $schema->create($name, function (Blueprint $table) use ($name): void {
             $table->bigIncrements('id');
             $table->string('bookmarker_type', 191);
             $table->string('bookmarker_id', 64);
@@ -51,10 +48,8 @@ class CreatePharaonicBookmarksTable extends Migration
 
     /**
      * Reverse the migrations.
-     *
-     * @return void
      */
-    public function down()
+    public function down(): void
     {
         $model = BookmarkManager::newModel();
 

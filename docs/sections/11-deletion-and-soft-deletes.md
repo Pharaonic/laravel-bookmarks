@@ -19,6 +19,18 @@ $post->forceDelete();   // the bookmarks are deleted
 
 The cleanup deletes the rows with one query and dispatches no `BookmarkRemoved` events.
 
+### Cleanup and transactions
+
+The cleanup runs in the model's `deleted` event, after the model's row is deleted, as a separate query on the bookmark model's connection. Deleting the model and its bookmarks is atomic only when you wrap the delete in a transaction on that same connection; then a failed cleanup rolls the model's delete back too:
+
+```php
+DB::transaction(function () use ($post) {
+    $post->delete();
+});
+```
+
+Without a transaction, a cleanup that fails (a lost connection, for example) leaves the model deleted and its bookmarks in the table. When the model and the bookmarks live on different connections, no transaction covers both: remove leftover bookmarks as shown below.
+
 ### Turning cleanup off
 
 ```php title="config/pharaonic/bookmarks.php"

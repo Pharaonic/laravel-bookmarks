@@ -1,9 +1,12 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Pharaonic\Laravel\Bookmarks\ValueObjects;
 
 use JsonSerializable;
 use LogicException;
+use Pharaonic\Laravel\Bookmarks\Support\MessageTranslator;
 use Pharaonic\Laravel\Bookmarks\Support\MetaNormalizer;
 use stdClass;
 
@@ -50,10 +53,7 @@ final class BookmarkMeta implements JsonSerializable
      */
     public function __set(string $key, mixed $value): void
     {
-        throw new LogicException(sprintf(
-            'Bookmark metadata is read-only, so [%s] cannot be set. Pass the whole new metadata to bookmark(), or assign the bookmark\'s meta attribute.',
-            $key
-        ));
+        throw new LogicException(MessageTranslator::get('meta_read_only_set', ['key' => $key]));
     }
 
     /**
@@ -61,10 +61,7 @@ final class BookmarkMeta implements JsonSerializable
      */
     public function __unset(string $key): void
     {
-        throw new LogicException(sprintf(
-            'Bookmark metadata is read-only, so [%s] cannot be unset. Pass the whole new metadata to bookmark(), or assign the bookmark\'s meta attribute.',
-            $key
-        ));
+        throw new LogicException(MessageTranslator::get('meta_read_only_unset', ['key' => $key]));
     }
 
     /**
