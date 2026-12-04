@@ -23,4 +23,7 @@ items:
   - icon: tag
     title: Any Model, Any Key
     text: Users, teams or bots bookmark posts, products or each other, with integer, UUID and ULID keys in one table.
+  - icon: bot
+    title: AI Ready
+    text: "Ships a Laravel Boost guideline and a `bookmarks-development` skill, so `php artisan boost:install` teaches Claude Code, Cursor, Codex or Copilot the package."
 ---
