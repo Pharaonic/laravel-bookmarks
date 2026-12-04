@@ -126,6 +126,7 @@ Deleting a model through Eloquent deletes the bookmarks it kept (`CanBookmark`) 
 
 - The unique index on the pair, not a read, decides: two simultaneous `bookmark()` calls create one row; the last metadata wins, whole.
 - Outside a transaction, a deadlock, lock wait timeout or MariaDB snapshot conflict (error 1020) is retried a few times with a short pause; inside your transaction it reaches you as a `QueryException` (1020 with the code `40001`): run `DB::transaction($callback, $attempts)`.
+- Under heavy contention on one pair (many requests bookmarking, unbookmarking and toggling it at once) a call can fail after its five runs and throw the last database error; nothing it did is kept, so retry it.
 - When the row keeps disappearing under a write, `bookmark()` throws `RuntimeException` rather than report a bookmark that isn't stored.
 - Concurrent toggles of one pair never leave two rows, but two toggles at once don't simply cancel out.
 
@@ -139,4 +140,4 @@ Deleting a model through Eloquent deletes the bookmarks it kept (`CanBookmark`) 
 
 ## Testing
 
-Use your normal database tests (`RefreshDatabase` works: the test's own transaction doesn't hold the events back). Assert state with `hasBookmarked()`, `bookmarkOf()->meta` or `assertDatabaseHas('bookmarks', [...])` with string ids, and events with `Event::fake([BookmarkCreated::class])` and `Event::assertDispatched(BookmarkCreated::class)`. Inside a `DB::transaction()` in the test, the events are dispatched when it commits.
+Use your normal database tests (`RefreshDatabase` works: the test's own transaction doesn't hold the events back). Assert state with `hasBookmarked()`, `bookmarkOf()->meta` or `assertDatabaseHas('bookmarks', [...])` with string ids, and events with `Event::fake([BookmarkCreated::class])` and `Event::assertDispatched(BookmarkCreated::class)`. Inside a `DB::transaction()` in the test, the events are dispatched when it commits. Fake only the package's events: a bare `Event::fake()` before the test's connection opens also fakes Laravel's transaction events, and the package then dispatches its events right after each write instead of after the commit (`RefreshDatabase` opens the connection first; otherwise call `DB::connection()` before faking).
