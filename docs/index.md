@@ -19,13 +19,13 @@ breadcrumbs:
 card:
   topic: database
   icon: tag
-  tags: bookmarks bookmark save saved items read later favorites metadata json eloquent polymorphic morph users posts uuid ulid soft deletes events unique index
+  tags: bookmarks bookmark save saved items read later favorites metadata json eloquent polymorphic morph users posts uuid ulid soft deletes events unique index ai-ready laravel-boost
   description: "Let any Eloquent model bookmark any other, with JSON-object metadata on each bookmark: replace or keep it in one call, read it through an immutable value object, and rely on a unique index that keeps each pair to one row."
 
 seo:
   title: "{package.fullName} - Polymorphic Bookmarks with Metadata for Eloquent"
   description: "{package.name} adds bookmarks between any two Laravel Eloquent models, each with JSON-object metadata: replace-or-keep writes, an immutable metadata object, database-enforced uniqueness, native relations, UUID and ULID keys."
-  keywords: laravel bookmarks, laravel bookmark package, eloquent bookmarks, laravel polymorphic bookmarks, laravel saved items, laravel read later, laravel favorites with metadata, laravel bookmark notes, laravel morph bookmarks, laravel json metadata
+  keywords: laravel bookmarks, laravel bookmark package, eloquent bookmarks, laravel polymorphic bookmarks, laravel saved items, laravel read later, laravel favorites with metadata, laravel bookmark notes, laravel morph bookmarks, laravel json metadata, laravel boost, ai ready
   author: Pharaonic
   images:
     - "{package.cover}"
