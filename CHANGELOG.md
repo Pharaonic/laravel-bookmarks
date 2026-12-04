@@ -7,6 +7,7 @@ All notable changes to this project are documented here.
 ### Changed
 
 - Outside a caller's transaction, deadlocks, lock wait timeouts, MariaDB snapshot conflicts (1020) and a busy or locked SQLite database are retried by the package with one budget of 5 runs and a short, growing, jittered pause, recognized from `errorInfo` only. No `attempts` are passed to `transaction()` any more (it used to be 3 runs back to back, matched by Laravel from the exception message). Inside a caller's transaction the error still goes to the caller.
+- Explained in the docs that under heavy contention on one pair a call can still fail after its 5 runs and can be retried, and how to order a bare `Event::fake()` in tests so the events still wait for the commit.
 
 ### Fixed
 
