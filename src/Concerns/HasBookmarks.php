@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Pharaonic\Laravel\Bookmarks\Concerns;
 
 use Illuminate\Database\Eloquent\Builder;
@@ -20,7 +22,7 @@ trait HasBookmarks
      */
     public static function bootHasBookmarks(): void
     {
-        static::deleted(function (Model $model) {
+        static::deleted(function (Model $model): void {
             BookmarkManager::cleanUp($model, 'bookmarkable');
         });
     }
@@ -70,7 +72,7 @@ trait HasBookmarks
      */
     public function scopeWhereBookmarkedBy(Builder $query, Model $bookmarker): void
     {
-        $query->whereHas('bookmarks', function (Builder $bookmarks) use ($bookmarker) {
+        $query->whereHas('bookmarks', function (Builder $bookmarks) use ($bookmarker): void {
             BookmarkManager::constrain($bookmarks, 'bookmarker', $bookmarker);
         });
     }
@@ -82,7 +84,7 @@ trait HasBookmarks
      */
     public function scopeWhereNotBookmarkedBy(Builder $query, Model $bookmarker): void
     {
-        $query->whereDoesntHave('bookmarks', function (Builder $bookmarks) use ($bookmarker) {
+        $query->whereDoesntHave('bookmarks', function (Builder $bookmarks) use ($bookmarker): void {
             BookmarkManager::constrain($bookmarks, 'bookmarker', $bookmarker);
         });
     }

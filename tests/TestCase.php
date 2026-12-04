@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Pharaonic\Laravel\Bookmarks\Tests;
 
 use Illuminate\Contracts\Console\Kernel;
@@ -38,7 +40,7 @@ abstract class TestCase extends Orchestra
     }
 
     /**
-     * The test database: in-memory SQLite, unless BOOKMARKS_DB selects mysql or pgsql.
+     * The test database: in-memory SQLite, unless BOOKMARKS_DB selects mysql, mariadb or pgsql.
      *
      * @return array<string, mixed>
      */
@@ -52,8 +54,9 @@ abstract class TestCase extends Orchestra
 
         switch ($env('BOOKMARKS_DB', 'sqlite')) {
             case 'mysql':
+            case 'mariadb':
                 return [
-                    'driver' => 'mysql',
+                    'driver' => $env('BOOKMARKS_DB', 'sqlite'),
                     'host' => $env('BOOKMARKS_DB_HOST', '127.0.0.1'),
                     'port' => $env('BOOKMARKS_DB_PORT', '3306'),
                     'database' => $env('BOOKMARKS_DB_DATABASE', 'bookmarks'),
