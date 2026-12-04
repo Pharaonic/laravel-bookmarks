@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 use Illuminate\Support\ServiceProvider;
 use Pharaonic\Laravel\Bookmarks\BookmarksServiceProvider;
 use Pharaonic\Laravel\Bookmarks\Models\Bookmark;
@@ -42,5 +44,20 @@ test('the migrations are published to database migrations', function () {
 
         $this->assertArrayHasKey($source, $published, $tag);
         $this->assertSame($this->app->databasePath('migrations'), $published[$source]);
+    }
+});
+
+test('the translations are published to lang vendor bookmarks', function () {
+    $source = str_replace('\\', '/', (string) realpath(__DIR__.'/../../resources/lang'));
+
+    foreach (['pharaonic', 'laravel-bookmarks', 'pharaonic-translations', 'bookmarks-translations'] as $tag) {
+        $published = [];
+
+        foreach (ServiceProvider::pathsToPublish(BookmarksServiceProvider::class, $tag) as $from => $to) {
+            $published[str_replace('\\', '/', realpath($from) ?: $from)] = str_replace('\\', '/', $to);
+        }
+
+        $this->assertArrayHasKey($source, $published, $tag);
+        $this->assertSame(str_replace('\\', '/', $this->app->resourcePath('lang/vendor/bookmarks')), $published[$source]);
     }
 });
