@@ -9,6 +9,8 @@ badges:
     color: purple
   - label: "{package.downloadsShort}+ downloads"
     color: blue
+  - label: AI Ready · Laravel Boost
+    color: violet
 eyebrow: "{package.name}"
 title: Bookmarks that remember
 highlight: why they were saved
@@ -27,4 +29,4 @@ labels:
   copied: Copied!
 ---
 
-Add `CanBookmark` to the model that bookmarks and `HasBookmarks` to the model that is bookmarked, run one migration, and write `$user->bookmark($post, ['note' => 'Read later'])`. Each bookmark carries a JSON object you read as `$bookmark->meta->note`, and a unique index keeps each pair to one row, even when two requests arrive at once.
+Add `CanBookmark` to the model that bookmarks and `HasBookmarks` to the model that is bookmarked, run one migration, and write `$user->bookmark($post, ['note' => 'Read later'])`. Each bookmark carries a JSON object you read as `$bookmark->meta->note`, and a unique index keeps each pair to one row, even when two requests arrive at once. It is AI ready: `php artisan boost:install` teaches your coding agent the package through Laravel Boost.
