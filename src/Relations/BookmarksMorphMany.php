@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Pharaonic\Laravel\Bookmarks\Relations;
 
 use Illuminate\Database\Connection;
@@ -21,10 +23,8 @@ final class BookmarksMorphMany extends MorphMany
 {
     /**
      * The parent key, as the string the bookmarks table stores.
-     *
-     * @return mixed
      */
-    public function getParentKey()
+    public function getParentKey(): mixed
     {
         $key = parent::getParentKey();
 
@@ -35,9 +35,8 @@ final class BookmarksMorphMany extends MorphMany
      * Constrain eager loading to the parents' keys, as strings.
      *
      * @param  array<int, \Illuminate\Database\Eloquent\Model>  $models
-     * @return void
      */
-    public function addEagerConstraints(array $models)
+    public function addEagerConstraints(array $models): void
     {
         $keys = [];
 
@@ -57,9 +56,8 @@ final class BookmarksMorphMany extends MorphMany
      * The subquery behind has(), whereHas() and withCount().
      *
      * @param  mixed  $columns
-     * @return Builder
      */
-    public function getRelationExistenceQuery(Builder $query, Builder $parentQuery, $columns = ['*'])
+    public function getRelationExistenceQuery(Builder $query, Builder $parentQuery, $columns = ['*']): Builder
     {
         $grammar = $query->getQuery()->getGrammar();
         $parentKey = $grammar->wrap($this->getQualifiedParentKeyName());

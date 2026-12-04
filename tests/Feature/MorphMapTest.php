@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Pharaonic\Laravel\Bookmarks\Tests\Feature;
 
 use Illuminate\Database\ClassMorphViolationException;

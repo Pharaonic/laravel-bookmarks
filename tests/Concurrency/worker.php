@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 /*
  * One worker of ConcurrencyTest: boots the package, waits for the shared
  * start time, then acts on one pair and prints the result as JSON.
