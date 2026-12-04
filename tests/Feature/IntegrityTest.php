@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Database\Eloquent\Relations\Relation;
+use Illuminate\Database\Events\TransactionCommitted;
 use Illuminate\Database\QueryException;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Carbon;
@@ -10,6 +11,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Schema;
 use Pharaonic\Laravel\Bookmarks\Events\BookmarkCreated;
+use Pharaonic\Laravel\Bookmarks\Events\BookmarkRemoved;
 use Pharaonic\Laravel\Bookmarks\Events\BookmarkUpdated;
 use Pharaonic\Laravel\Bookmarks\Models\Bookmark;
 use Pharaonic\Laravel\Bookmarks\Support\BookmarkManager;
@@ -49,6 +51,7 @@ test('a unique violation on insert replaces the metadata of the winning row', fu
         }
     });
     Event::fake([BookmarkCreated::class, BookmarkUpdated::class]);
+    $commits = countOutermostBookmarkCommits();
 
     $bookmark = $user->bookmark($post, ['loser' => true]);
 
@@ -58,6 +61,54 @@ test('a unique violation on insert replaces the metadata of the winning row', fu
     $this->assertSame(1, Bookmark::query()->count());
     Event::assertNotDispatched(BookmarkCreated::class);
     Event::assertDispatchedTimes(BookmarkUpdated::class, 1);
+
+    // The refused insert's transaction ended, and the row was locked and
+    // updated in a new one, so no shared lock was held while waiting.
+    $this->assertSame(2, $commits->count);
+});
+
+test('a toggle refused by the pair index removes the row in a new transaction', function () {
+    if (DB::connection()->getDriverName() === 'sqlite') {
+        $this->markTestSkipped('SQLite lets one connection write at a time.');
+    }
+
+    $user = User::create();
+    $post = Post::create();
+    $attempts = new stdClass;
+    $attempts->count = 0;
+
+    // Another request commits the pair just before this call's insert.
+    Bookmark::creating(function () use ($attempts, $user, $post) {
+        if ($attempts->count++ === 0) {
+            insertBookmarkFromAnotherConnection($user, $post, '{"winner":true}');
+        }
+    });
+    Event::fake([BookmarkCreated::class, BookmarkRemoved::class]);
+    $commits = countOutermostBookmarkCommits();
+
+    $this->assertNull($user->toggleBookmark($post));
+
+    $this->assertSame(1, $attempts->count);
+    $this->assertSame(0, Bookmark::query()->count());
+    $this->assertSame(2, $commits->count);
+    Event::assertNotDispatched(BookmarkCreated::class);
+    Event::assertDispatchedTimes(BookmarkRemoved::class, 1);
+});
+
+test('a toggle refused inside the callers transaction removes the row there', function () {
+    $user = User::create();
+    $post = Post::create();
+    $user->bookmark($post);
+    Event::fake([BookmarkRemoved::class]);
+    $commits = countOutermostBookmarkCommits();
+
+    DB::transaction(function () use ($user, $post) {
+        $this->assertNull($user->toggleBookmark($post));
+    });
+
+    $this->assertSame(0, Bookmark::query()->count());
+    $this->assertSame(1, $commits->count);
+    Event::assertDispatchedTimes(BookmarkRemoved::class, 1);
 });
 
 test('a bookmark committed during the callers transaction is found not thrown', function () {
@@ -201,7 +252,7 @@ test('a deadlock that keeps happening is thrown', function () {
         $this->assertStringContainsString('Deadlock found', $exception->getMessage());
     }
 
-    $this->assertSame(3, $attempts->count);
+    $this->assertSame(5, $attempts->count);
     $this->assertSame(0, Bookmark::query()->count());
     $this->assertSame(0, DB::transactionLevel());
 });
@@ -249,7 +300,7 @@ test('a snapshot conflict that keeps happening is thrown as a serialization fail
         $this->assertStringContainsString('Record has changed since last read', $exception->getMessage());
     }
 
-    $this->assertSame(3, $attempts->count);
+    $this->assertSame(5, $attempts->count);
     $this->assertSame(0, Bookmark::query()->count());
     $this->assertSame(0, DB::transactionLevel());
 });
@@ -281,6 +332,62 @@ test('only error 1020 becomes a serialization failure', function () {
     $this->assertSame($exception, BookmarkManager::asSerializationFailure($exception));
 });
 
+test('a lock wait timeout outside a transaction is retried', function () {
+    $attempts = failBookmarkInsertsWithDriverError(2, 'HY000', 1205, 'Lock wait timeout exceeded; try restarting transaction');
+    Event::fake([BookmarkCreated::class]);
+
+    User::create()->bookmark(Post::create());
+
+    $this->assertSame(3, $attempts->count);
+    $this->assertSame(1, Bookmark::query()->count());
+    Event::assertDispatchedTimes(BookmarkCreated::class, 1);
+});
+
+test('an error is retried from the driver error never from the message', function () {
+    // The message reads like a deadlock (a stored value can put that text in
+    // the bindings), but the driver reports another error: not retried.
+    $attempts = failBookmarkInsertsWithDriverError(1, '23000', 1048, 'Deadlock found when trying to get lock; try restarting transaction');
+
+    try {
+        User::create()->bookmark(Post::create());
+        $this->fail('The error was swallowed.');
+    } catch (PDOException $exception) {
+        // Laravel 9+ wraps it in a DeadlockException when it leaves the
+        // savepoint, because it matches the message; the package does not.
+        $query = $exception instanceof QueryException ? $exception : $exception->getPrevious();
+        $this->assertInstanceOf(QueryException::class, $query);
+        $this->assertSame(1048, $query->errorInfo[1] ?? null);
+    }
+
+    $this->assertSame(1, $attempts->count);
+    $this->assertSame(0, Bookmark::query()->count());
+});
+
+test('concurrency errors are recognized from error info', function (string $sqlState, $code, bool $expected) {
+    $pdo = new PDOException('SQLSTATE['.$sqlState.']: Deadlock found when trying to get lock');
+    $pdo->errorInfo = [$sqlState, $code, 'driver message'];
+    $exception = new QueryException('testing', 'select 1', [], $pdo);
+
+    $this->assertSame($expected, BookmarkManager::isConcurrencyError($exception));
+    $this->assertSame($expected, BookmarkManager::isConcurrencyError(new PDOException('wrapped', 0, $exception)));
+})->with([
+    'serialization failure' => ['40001', 1213, true],
+    'postgresql deadlock' => ['40P01', 7, true],
+    'mysql deadlock, another sqlstate' => ['HY000', 1213, true],
+    'lock wait timeout' => ['HY000', 1205, true],
+    'mariadb snapshot conflict' => ['HY000', 1020, true],
+    'mariadb snapshot conflict, string code' => ['HY000', '1020', true],
+    'sqlite busy' => ['HY000', 5, true],
+    'sqlite locked' => ['HY000', 6, true],
+    'duplicate entry' => ['23000', 1062, false],
+    'missing table' => ['42S02', 1146, false],
+    'no driver code' => ['HY000', null, false],
+]);
+
+test('an exception without a query exception is no concurrency error', function () {
+    $this->assertFalse(BookmarkManager::isConcurrencyError(new PDOException('SQLSTATE[40001]: Deadlock found when trying to get lock')));
+});
+
 test('a pair that keeps vanishing after a unique violation is thrown not looped', function () {
     $attempts = failBookmarkInsertsWith(
         'UNIQUE constraint failed: bookmarks.bookmarkable_type, bookmarks.bookmarkable_id, bookmarks.bookmarker_type, bookmarks.bookmarker_id'
@@ -290,10 +397,12 @@ test('a pair that keeps vanishing after a unique violation is thrown not looped'
         User::create()->bookmark(Post::create());
         $this->fail('A pair that kept vanishing was reported as bookmarked.');
     } catch (RuntimeException $exception) {
-        $this->assertStringContainsString('deleted while it was being written, 3 times in a row', $exception->getMessage());
+        $this->assertStringContainsString('deleted while it was being written, 5 times in a row', $exception->getMessage());
     }
 
-    $this->assertSame(3, $attempts->count);
+    // Five runs. Outside SQLite, every other one is a locking read that
+    // misses the pair and ends its transaction instead of inserting.
+    $this->assertSame(DB::connection()->getDriverName() === 'sqlite' ? 5 : 3, $attempts->count);
     $this->assertSame(0, Bookmark::query()->count());
 });
 
@@ -409,6 +518,50 @@ function failBookmarkInsertsWith(string $message, string $sqlState = '23000'): s
     });
 
     return $attempts;
+}
+
+/**
+ * Make the first $times inserts of a bookmark fail with the driver error.
+ *
+ * @param  int|string  $code
+ */
+function failBookmarkInsertsWithDriverError(int $times, string $sqlState, $code, string $message): stdClass
+{
+    $attempts = new stdClass;
+    $attempts->count = 0;
+
+    Bookmark::creating(function () use ($attempts, $times, $sqlState, $code, $message) {
+        if (++$attempts->count > $times) {
+            return;
+        }
+
+        $pdo = new PDOException('SQLSTATE['.$sqlState.']: General error: '.$code.' '.$message);
+        $pdo->errorInfo = [$sqlState, $code, $message];
+
+        throw new QueryException('testing', 'insert into `bookmarks` ...', [], $pdo);
+    });
+
+    return $attempts;
+}
+
+/**
+ * Count the commits of outermost transactions on the default connection.
+ */
+function countOutermostBookmarkCommits(): stdClass
+{
+    $commits = new stdClass;
+    $commits->count = 0;
+
+    $dispatcher = DB::connection()->getEventDispatcher();
+    expect($dispatcher)->not->toBeNull();
+
+    $dispatcher->listen(TransactionCommitted::class, function (TransactionCommitted $event) use ($commits) {
+        if ($event->connection->transactionLevel() === 0) {
+            $commits->count++;
+        }
+    });
+
+    return $commits;
 }
 
 function insertBookmarkFromAnotherConnection(User $user, Post $post, string $meta): void
