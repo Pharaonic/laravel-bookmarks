@@ -50,13 +50,23 @@ test('simultaneous toggles never duplicate the bookmark', function () {
     $this->assertSame(Bookmark::query()->count() === 1, $user->hasBookmarked($post));
 });
 
+test('repeated simultaneous toggles never fail nor duplicate the bookmark', function () {
+    // Each refused insert ends its transaction before the row is locked, so
+    // the toggles queue for the row instead of deadlocking one another.
+    [$user, $post] = bookmarkRace($this->useSharedDatabase(), 'toggle', true, 10);
+
+    $this->assertLessThanOrEqual(1, Bookmark::query()->count());
+    $this->assertSame(Bookmark::query()->count() === 1, $user->hasBookmarked($post));
+});
+
 /**
- * Start the workers on one pair at the same moment and collect what each returned.
+ * Start the workers on one pair at the same moment and collect what each
+ * returned. With rounds, each worker repeats the action and returns its last result.
  *
  * @param  array<string, string>  $env
  * @return array{0: User, 1: Post, 2: array<int, array<string, mixed>>}
  */
-function bookmarkRace(array $env, string $action, bool $bookmarked = false): array
+function bookmarkRace(array $env, string $action, bool $bookmarked = false, int $rounds = 1): array
 {
     $user = User::create();
     $post = Post::create();
@@ -71,11 +81,11 @@ function bookmarkRace(array $env, string $action, bool $bookmarked = false): arr
 
     for ($i = 1; $i <= CONCURRENCY_WORKERS; $i++) {
         $process = new Process(
-            [PHP_BINARY, __DIR__.'/../Processes/worker.php', $action, (string) $user->getKey(), (string) $post->getKey(), $start, (string) $i],
+            [PHP_BINARY, __DIR__.'/../Processes/worker.php', $action, (string) $user->getKey(), (string) $post->getKey(), $start, (string) $i, (string) $rounds],
             null,
             $env,
             null,
-            60
+            120
         );
         $process->start();
         $processes[] = $process;
