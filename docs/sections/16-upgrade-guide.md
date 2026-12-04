@@ -1,5 +1,13 @@
 ## Upgrade Guide
 
+### From 12.1 to 12.2
+
+`composer update pharaonic/laravel-bookmarks` is enough; the API is unchanged. What changes:
+
+- Outside your transaction, a write that hits a deadlock, a lock wait timeout, a MariaDB snapshot conflict or a busy SQLite database now runs up to five times in all, after a short random pause, instead of three times back to back through Laravel's `transaction()` attempts. The error is recognized from the driver's SQLSTATE and error code, never from the message. A `RuntimeException` for a bookmark that keeps being deleted now says "5 times in a row".
+- When the unique index refuses an insert, outside your transaction, `bookmark()` and `toggleBookmark()` read and lock the existing row in a new transaction. Concurrent toggles of one pair no longer deadlock one another on MySQL and MariaDB.
+- In tests that use `RefreshDatabase` or `DatabaseTransactions`, the events are dispatched as if the test's own transaction were not there, so `Event::fake()` sees them (see [Events](#events)).
+
 ### From 12.0 to 12.1
 
 `composer update pharaonic/laravel-bookmarks` is enough: there is no migration to run and no configuration you have to publish again. Three behaviors change.

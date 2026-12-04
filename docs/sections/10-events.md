@@ -58,6 +58,30 @@ DB::transaction(function () use ($user, $post) {
 });
 ```
 
+### Events in your tests
+
+Tests that use `RefreshDatabase` (or `DatabaseTransactions`) run inside a transaction that the trait opens and never commits. That transaction does not count: the events are dispatched as if it were not there, so `Event::fake()` sees them right after the call, and a `DB::transaction()` in the test dispatches them when it commits.
+
+```php
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Event;
+use Pharaonic\Laravel\Bookmarks\Events\BookmarkCreated;
+
+class BookmarkTest extends TestCase
+{
+    use RefreshDatabase;
+
+    public function test_bookmarking_dispatches_the_event(): void
+    {
+        Event::fake([BookmarkCreated::class]);
+
+        $user->bookmark($post);
+
+        Event::assertDispatched(BookmarkCreated::class);
+    }
+}
+```
+
 ### Turning events off
 
 Set `events` to `false` to dispatch none of the three events:
