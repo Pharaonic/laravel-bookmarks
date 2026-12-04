@@ -4,9 +4,10 @@ declare(strict_types=1);
 
 /*
  * One worker of ConcurrencyTest: boots the package, waits for the shared
- * start time, then acts on one pair and prints the result as JSON.
+ * start time, then acts on one pair and prints the result as JSON. With a
+ * number of rounds, it repeats the action and prints the last result.
  *
- * Usage: php worker.php <bookmark|unbookmark|toggle> <user id> <post id> <start time> <worker number>
+ * Usage: php worker.php <bookmark|unbookmark|toggle> <user id> <post id> <start time> <worker number> [rounds]
  */
 
 use Illuminate\Support\Facades\Event;
@@ -19,6 +20,7 @@ use Pharaonic\Laravel\Bookmarks\Tests\Processes\WorkerApplication;
 require __DIR__.'/../../vendor/autoload.php';
 
 [, $action, $userId, $postId, $start, $worker] = $argv;
+$rounds = max(1, (int) ($argv[6] ?? 1));
 
 (new WorkerApplication('worker'))->createApplication();
 
@@ -37,18 +39,20 @@ if ((float) $start > microtime(true)) {
     time_sleep_until((float) $start);
 }
 
-switch ($action) {
-    case 'bookmark':
-        $bookmark = $user->bookmark($post, ['worker'.$worker => true]);
-        $result = ['id' => $bookmark->getKey(), 'meta' => $bookmark->meta];
+for ($round = 0; $round < $rounds; $round++) {
+    switch ($action) {
+        case 'bookmark':
+            $bookmark = $user->bookmark($post, ['worker'.$worker => true]);
+            $result = ['id' => $bookmark->getKey(), 'meta' => $bookmark->meta];
 
-        break;
-    case 'unbookmark':
-        $result = ['removed' => $user->unbookmark($post)];
+            break;
+        case 'unbookmark':
+            $result = ['removed' => $user->unbookmark($post)];
 
-        break;
-    default:
-        $result = ['bookmarked' => $user->toggleBookmark($post) !== null];
+            break;
+        default:
+            $result = ['bookmarked' => $user->toggleBookmark($post) !== null];
+    }
 }
 
 echo json_encode($result + $events);
