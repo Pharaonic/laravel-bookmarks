@@ -77,6 +77,8 @@ class BookmarkTest extends TestCase
 }
 ```
 
+Fake only the events you assert on, as above. A bare `Event::fake()` also fakes Laravel's own transaction events on any connection opened after it, so the package cannot see transactions begin: it dispatches its events right after each write, before the transaction commits and even when it rolls back. `RefreshDatabase` opens the connection before the test runs. In a test without it, call `DB::connection()` (or run a query) before a bare `Event::fake()`.
+
 ### Turning events off
 
 Set `events` to `false` to dispatch none of the three events:
