@@ -9,6 +9,7 @@
   <a href="https://packagist.org/packages/Pharaonic/laravel-bookmarks" target="_blank"><img src="https://img.shields.io/static/v1?label=Packagist&message=pharaonic/laravel-bookmarks&color=blue&logo=packagist&logoColor=white" alt="Source"></a>
   <a href="https://packagist.org/packages/pharaonic/laravel-bookmarks" target="_blank"><img src="https://poser.pugx.org/pharaonic/laravel-bookmarks/v" alt="Packagist Version"></a>
   <a href="https://packagist.org/packages/pharaonic/laravel-bookmarks" target="_blank"><img src="https://poser.pugx.org/pharaonic/laravel-bookmarks/downloads" alt="Packagist Downloads"></a>
+  <a href="https://pharaonic.dev/packages/laravel/bookmarks#ai-ready" target="_blank"><img src="https://img.shields.io/static/v1?label=AI%20Ready&message=Laravel%20Boost&color=8B5CF6&style=flat-square" alt="AI Ready: Laravel Boost"></a>
 </p>
 
 <h3 align="center">Polymorphic bookmarks for Eloquent models, with JSON-object metadata.</h3>

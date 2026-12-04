@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented here.
 
+## 10.2.0 - Unreleased
+
+### Added
+
+- Laravel Boost resources: a guideline (`resources/boost/guidelines/core.blade.php`) and the `bookmarks-development` skill, written from the public API, with an AI Ready docs section, the README badge and landing items. Boost 1.8 on Laravel 10.49+ installs the guideline; the skill needs Boost 2 (Laravel 11.45.3+).
+
+### Changed
+
+- Outside a caller's transaction, deadlocks, lock wait timeouts, MariaDB snapshot conflicts (1020) and a busy or locked SQLite database are retried by the package with one budget of 5 runs and a short, growing, jittered pause, recognized from `errorInfo` only. No `attempts` are passed to `transaction()` any more (it used to be 3 runs back to back, matched by Laravel from the exception message). Inside a caller's transaction the error still goes to the caller.
+- Explained, in the docs and the Boost skill that under heavy contention on one pair a call can still fail after its 5 runs and can be retried, and how to order a bare `Event::fake()` in tests so the events still wait for the commit.
+
+### Fixed
+
+- Concurrent `toggleBookmark()` calls of one pair no longer deadlock one another on MySQL and MariaDB: after the pair's unique index refuses the insert, the package commits the empty transaction and locks and removes the row in a new one, instead of asking for the exclusive lock while holding the shared lock the refused insert left. `bookmark()` does the same, and never inserts while holding the gap lock of a locking read that missed. Inside a caller's transaction and on SQLite the row is still read in place.
+- Tests that use `RefreshDatabase` or `DatabaseTransactions` see `BookmarkCreated`, `BookmarkUpdated` and `BookmarkRemoved` with `Event::fake()`: the transaction the trait opens without events, and never commits, no longer counts as the outermost one.
+
 ## 10.1.0 - 2026-12-04
 
 ### Added
