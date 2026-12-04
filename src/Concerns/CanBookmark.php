@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Pharaonic\Laravel\Bookmarks\Concerns;
 
 use Illuminate\Database\Eloquent\Model;
@@ -19,7 +21,7 @@ trait CanBookmark
      */
     public static function bootCanBookmark(): void
     {
-        static::deleted(function (Model $model) {
+        static::deleted(function (Model $model): void {
             BookmarkManager::cleanUp($model, 'bookmarker');
         });
     }

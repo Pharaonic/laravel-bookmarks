@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Pharaonic\Laravel\Bookmarks\Models;
 
 use Illuminate\Database\Eloquent\Builder;
@@ -8,6 +10,8 @@ use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Illuminate\Support\Facades\Config;
 use InvalidArgumentException;
 use Pharaonic\Laravel\Bookmarks\Support\BookmarkManager;
+use Pharaonic\Laravel\Bookmarks\Support\EventSwitch;
+use Pharaonic\Laravel\Bookmarks\Support\MessageTranslator;
 use Pharaonic\Laravel\Bookmarks\Support\MetaNormalizer;
 use Pharaonic\Laravel\Bookmarks\ValueObjects\BookmarkMeta;
 use UnexpectedValueException;
@@ -68,6 +72,23 @@ class Bookmark extends Model
         $table = Config::get('pharaonic.bookmarks.table', 'bookmarks');
 
         return is_string($table) && $table !== '' ? $table : 'bookmarks';
+    }
+
+    /**
+     * Run the callback without dispatching BookmarkCreated, BookmarkUpdated or
+     * BookmarkRemoved for the changes it makes, even when their transaction
+     * commits after the callback returned. Scopes nest, the previous state comes
+     * back when the callback throws, and Eloquent's own model events and other
+     * packages' events are not affected.
+     *
+     * @template T
+     *
+     * @param  callable(): T  $callback
+     * @return T
+     */
+    public static function withoutBookmarkEvents(callable $callback): mixed
+    {
+        return EventSwitch::suppress($callback);
     }
 
     /**
@@ -151,9 +172,7 @@ class Bookmark extends Model
     public function setMetaAttribute(mixed $value): void
     {
         if ($value === null) {
-            throw new InvalidArgumentException(
-                'Bookmark metadata cannot be null: assign [] to store the empty object {}.'
-            );
+            throw new InvalidArgumentException(MessageTranslator::get('meta_null'));
         }
 
         $encoded = MetaNormalizer::encode(MetaNormalizer::normalize($value));
@@ -180,12 +199,12 @@ class Bookmark extends Model
 
     private function corrupt(?UnexpectedValueException $previous, mixed $value): UnexpectedValueException
     {
-        return new UnexpectedValueException(sprintf(
-            'The meta column of bookmark [%s] in the [%s] table holds %s, not a JSON object. '
-            .'Repair the row, or assign new metadata to replace it.',
-            is_scalar($this->getKey()) ? (string) $this->getKey() : '?',
-            $this->getTable(),
-            $previous ? 'an invalid value ('.$previous->getMessage().')' : ($value === null ? 'NULL' : get_debug_type($value))
-        ), 0, $previous);
+        return new UnexpectedValueException(MessageTranslator::get('stored_corrupt', [
+            'key' => is_scalar($this->getKey()) ? (string) $this->getKey() : '?',
+            'table' => $this->getTable(),
+            'value' => $previous
+                ? MessageTranslator::get('stored_corrupt_invalid', ['reason' => $previous->getMessage()])
+                : ($value === null ? 'NULL' : get_debug_type($value)),
+        ]), 0, $previous);
     }
 }
