@@ -57,10 +57,20 @@ class ConcurrencyTest extends TestCase
         $this->assertSame(Bookmark::query()->count() === 1, $user->hasBookmarked($post));
     }
 
+    public function test_repeated_simultaneous_toggles_never_fail_nor_duplicate_the_bookmark(): void
+    {
+        // Each refused insert ends its transaction before the row is locked, so
+        // the toggles queue for the row instead of deadlocking one another.
+        [$user, $post] = $this->race('toggle', true, 10);
+
+        $this->assertLessThanOrEqual(1, Bookmark::query()->count());
+        $this->assertSame(Bookmark::query()->count() === 1, $user->hasBookmarked($post));
+    }
+
     /**
      * @return array{0: User, 1: Post, 2: array<int, array<string, mixed>>}
      */
-    private function race(string $action, bool $bookmarked = false): array
+    private function race(string $action, bool $bookmarked = false, int $rounds = 1): array
     {
         $env = $this->useSharedDatabase();
         $user = User::create();
@@ -76,11 +86,11 @@ class ConcurrencyTest extends TestCase
 
         for ($i = 1; $i <= self::WORKERS; $i++) {
             $process = new Process(
-                [PHP_BINARY, __DIR__.'/../Concurrency/worker.php', $action, (string) $user->getKey(), (string) $post->getKey(), $start, (string) $i],
+                [PHP_BINARY, __DIR__.'/../Concurrency/worker.php', $action, (string) $user->getKey(), (string) $post->getKey(), $start, (string) $i, (string) $rounds],
                 null,
                 $env,
                 null,
-                60
+                120
             );
             $process->start();
             $processes[] = $process;
