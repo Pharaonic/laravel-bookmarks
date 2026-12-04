@@ -6,6 +6,7 @@ All notable changes to this project are documented here.
 
 ### Added
 
+- Supports PHP 8.6. The line allows Pest 5 (`^5.3.4`) with PHPUnit 13 (`^13.4.5`) next to Pest 4, because Pest 4 cannot install on PHP 8.6, and requires Pint `^1.30.6`, the first release without PHP 8.6 deprecations.
 - Laravel Boost resources: a guideline (`resources/boost/guidelines/core.blade.php`) and the `bookmarks-development` skill, written from the public API, with an AI Ready docs section, the README badge and landing items. Boost 2 installs both.
 
 ### Changed
